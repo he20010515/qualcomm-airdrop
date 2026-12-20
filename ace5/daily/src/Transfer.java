@@ -31,7 +31,7 @@ public final class Transfer extends Service {
     private volatile long lastEvent;
     private final Wake ble=new Wake();
     private String files;
-    private long lastUpdate;
+    private long lastUpdate,lastTick;
     private static long now(){return SystemClock.elapsedRealtime();}
     static String summary(){
         if(until>0 && !busy && ticket.isEmpty()) {
@@ -114,7 +114,12 @@ public final class Transfer extends Service {
         public void run(){
             if(!active)return;
             if(until>0 && now()>=until && !hide){hide=true;write("hide");}
-            if(busy && !cancelled && now()-lastEvent>120000){
+            // ColorOS may freeze the app while native I/O is still moving.
+            // Let queued updates drain before considering the receiver stalled.
+            long current=now();
+            if(current-lastTick>5000)lastEvent=current;
+            lastTick=current;
+            if(receiving && busy && !cancelled && current-lastEvent>120000){
                 cancelled=true;killJob();receipt("传输超时","两分钟没有进度，请重新投送");
             }
             if(until>0 && !busy)refresh();
