@@ -133,7 +133,9 @@ case "${1:-}" in
     ip link set awdlmon0 mtu 8192 up
     sleep 2
     grep -q 'up=1 .*freq=2437 .*rx_flt=1/1(1)' "$P/awdl_status"
-    nohup setsid "$D/owly" standalone --monitor awdlmon0 --tap awdl0 --channel 2437 \
+    presence=share
+    if [ "${AWDL_MOBILE:-}" = 1 ]; then presence=fixed; fi
+    nohup setsid "$D/owly" standalone --presence "$presence" --monitor awdlmon0 --tap awdl0 --channel 2437 \
         --mac "$MAC" --name "$NAME" </dev/null >sta.log 2>&1 &
     echo $! >sta.pid
     sleep 2

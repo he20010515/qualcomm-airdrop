@@ -102,7 +102,14 @@ public final class Main extends Activity {
         }else if(!permitted()){
             button("允许蓝牙和通知",true,()->requestPermissions(PERMS,2));
         }else if(!inputs.isEmpty()){
-            button("查找附近设备",true,()->{Transfer.share(this,new ArrayList<>(inputs));inputs.clear();});
+            button("查找附近设备",true,()->{
+                try{
+                    Transfer.share(this,new ArrayList<>(inputs));
+                    inputs.clear();
+                }catch(SecurityException e){
+                    Toast.makeText(this,"未获得读取权限，请点「重新选择文件」后再试",Toast.LENGTH_LONG).show();
+                }
+            });
             button("重新选择文件",false,this::pick);
             button("取消",false,()->inputs.clear());
         }else{

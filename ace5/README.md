@@ -1,6 +1,6 @@
 # 一加 Ace 5 原生隔空投送
 
-**手机日用版**　[控制中心、系统分享、十分钟接收和开机待命](daily/README.md)。以下为命令行验证和构建记录。
+**手机日用版已实测 iPhone 双向收发**　[控制中心、系统分享、十分钟接收和开机待命](daily/README.md)。以下为命令行验证和构建记录。
 
 2026-12-20 实测。手机是 PKG110、Android 15、SM8650、WCN7851、`kiwi_v2`、qcacld 5.2.1.92C、`6.1.75-android14-OP-WILD`，KernelSU-Next 33497，SELinux Enforcing。Mac 为 macOS 27.2.1。Finder 在「其他设备」显示 **OnePlus Ace 5**。Mac 端使用系统隔空投送，手机端用 `owly` 命令行。
 
@@ -48,7 +48,7 @@ shasum -a 256 ~/Downloads/test.bin
 ## 哪个组合有效
 
 - 实测手机 STA 单链路 5745 MHz（ch149），AWDL 2437 MHz（ch6），Mac 接入 ch149。手机通过 QCA vendor 74 设 `89:1 88:1`，105 设 `43:1:4`，重连后用当前 ifindex 设 `43:0:4` 恢复自动选频。启动前后都查实际链路，2.4 GHz 正在使用时退出。不要在传输中切 AP。脚本不改路由器。
-- 在 92C 的 `NO_RX_PKT_HDR_TLV` 下，KIWI 原 monitor TLV 为 400 B，普通包为 272 B。共用 RXDMA_BUF 时按 272 B 对齐并保留长度一致性检查。KIWI 按 2G → MAC0、5/6G → MAC1 映射，按 monitor vdev 选 LMAC。保留上游 Action + QoS Data 过滤，Data 使用 NDI 默认信道。使用默认 `share` 和周期 mDNS 公告。
+- 在 92C 的 `NO_RX_PKT_HDR_TLV` 下，KIWI 原 monitor TLV 为 400 B，普通包为 272 B。共用 RXDMA_BUF 时按 272 B 对齐并保留长度一致性检查。KIWI 按 2G → MAC0、5/6G → MAC1 映射，按 monitor vdev 选 LMAC。保留上游 Action + QoS Data 过滤，Data 使用 NDI 默认信道。命令行保留默认 `share`，日用版从 1.1 起使用 `fixed`，两者都使用周期 mDNS 公告。
 - 反向配频（STA 2.4 GHz，AWDL 5745）即使 FP/MO 全开也未稳定完成发现。手机的本地发送副本不能证明 Mac 收到帧。ch6 这轮同时观测到 Mac 的 AWDL 主机路由、发往手机的单播 QoS Data、手机的 `seen by` 和 Finder 结果。未单独证明 5 GHz 失败的固件原因。
 - 设备使用固定实验 MAC，同一环境多台设备同时运行会冲突。独立模式沿用上游 IPv6 策略表 250 和优先级 100/101，若已被其他用途占用请勿运行。
 
