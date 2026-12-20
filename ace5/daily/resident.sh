@@ -181,12 +181,12 @@ rollback(){
     set +e
     rm -f "$armed"
     if [ -e "$P/awdl_enable" ]; then
-        svc wifi disable; sleep 2
+        /system/bin/svc wifi disable; sleep 2
         rmmod "$M"
     fi
     [ -d /sys/module/$M ] || insmod "$stock"
     clean_swap
-    svc wifi enable
+    /system/bin/svc wifi enable
     echo "初始化失败，已尝试恢复原厂。网络异常请重启" >&2
     exit 1
 }
@@ -218,11 +218,11 @@ swap(){
     trap rollback EXIT
     hooked
     echo 0 >"$PANIC"
-    svc wifi disable
+    /system/bin/svc wifi disable
     sleep 2
     rmmod "$M"
     insmod "$target"
-    svc wifi enable
+    /system/bin/svc wifi enable
     for n in $(seq 1 24); do
         sleep 1
         [ -e /sys/class/net/wlan0 ] || continue

@@ -19,5 +19,7 @@ sed -e "s/@RESIDENT_HASH@/$(shasum -a 256 resident.sh | cut -d' ' -f1)/" -e "s/@
 root "set -e; cd $d; umask 077; cp $tmp/* .; cp /vendor/lib/modules/qca_cld3_kiwi_v2.ko qca_cld3_kiwi_v2-stock.ko; chmod 700 *.sh owly nlvendor; chmod 600 *.ko; sh -n radio.sh; sh -n resident.sh; sh -n ace5.sh; mkdir -p inbox; sha256sum owly radio.sh"
 if [[ ${1:-} != tools ]]; then
     "${device[@]}" install --no-incremental -r build/AceDrop.apk
-    root "set -e; for p in POST_NOTIFICATIONS BLUETOOTH_CONNECT BLUETOOTH_ADVERTISE; do pm grant home.ace.drop android.permission.\$p; done; mkdir -p /data/adb/service.d; cp $d/95-acedrop.sh /data/adb/acedrop.new; chmod 700 /data/adb/acedrop.new; mv /data/adb/acedrop.new /data/adb/service.d/95-acedrop.sh; nohup setsid sh /data/adb/service.d/95-acedrop.sh install </dev/null >/dev/null 2>&1 &"
+    root "set -e; for p in POST_NOTIFICATIONS BLUETOOTH_CONNECT BLUETOOTH_ADVERTISE; do pm grant home.ace.drop android.permission.\$p; done"
 fi
+# Keep the watcher's hashes in sync even for a tools-only deployment.
+root "set -e; mkdir -p /data/adb/service.d; cp $d/95-acedrop.sh /data/adb/acedrop.new; chmod 700 /data/adb/acedrop.new; mv /data/adb/acedrop.new /data/adb/service.d/95-acedrop.sh; nohup setsid /system/bin/sh /data/adb/service.d/95-acedrop.sh install </dev/null >/dev/null 2>&1 &"

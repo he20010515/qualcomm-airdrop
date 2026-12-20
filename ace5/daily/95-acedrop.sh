@@ -9,6 +9,10 @@ trusted(){
         [ "$(sha256sum "$D/resident.sh" | cut -d' ' -f1)" = '@RESIDENT_HASH@' ]
 }
 (
+    # KernelSU starts this script with standalone BusyBox ash.
+    # Keep its svc/rmmod applets out of Android radio operations.
+    export PATH=/system/bin:/system/xbin:/vendor/bin
+    unset ASH_STANDALONE
     script=/data/adb/service.d/95-acedrop.sh
     version=$(stat -c %i "$script")
     until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
@@ -23,13 +27,13 @@ trusted(){
                 sleep 1
             done
         fi
-        sh "$D/radio.sh" boot </dev/null >"$D/boot.log" 2>&1
+        /system/bin/sh "$D/radio.sh" boot </dev/null >"$D/boot.log" 2>&1
     fi
     while [ "$(stat -c %i "$script")" = "$version" ]; do
         if [ -f "$D/mobile.owner" ]; then sleep 3; else sleep 12; fi
         [ "$(stat -c %i "$script")" = "$version" ] || exit 0
         [ -f "$D/mobile.owner" ] || [ -f "$D/fast.swap" ] || continue
         trusted || continue
-        sh "$D/radio.sh" watch </dev/null
+        /system/bin/sh "$D/radio.sh" watch </dev/null
     done
 ) </data/adb/acedrop.lock >/dev/null 2>&1 &
