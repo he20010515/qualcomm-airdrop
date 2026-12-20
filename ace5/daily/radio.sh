@@ -98,7 +98,7 @@ case "$1" in
     valid && [ -e mobile.ready ] || exit 1
     [ -e /sys/class/net/awdl0 ] || exit 1
     echo $$ >job.pid
-    export OWLY_MOBILE=1 OWLY_INSTANCE="$(cut -d' ' -f3 mobile.instance)"
+    export TMPDIR="$D" OWLY_MOBILE=1 OWLY_INSTANCE="$(cut -d' ' -f3 mobile.instance)"
     exec "$D/owly" "$@"
     ;;
 esac

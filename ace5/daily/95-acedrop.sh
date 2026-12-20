@@ -9,15 +9,25 @@ trusted(){
         [ "$(sha256sum "$D/resident.sh" | cut -d' ' -f1)" = '@RESIDENT_HASH@' ]
 }
 (
-    version=$(stat -c %i "$0")
+    script=/data/adb/service.d/95-acedrop.sh
+    version=$(stat -c %i "$script")
     until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
     for n in $(seq 1 16); do flock -n 0 && break; sleep 1; done
     flock -n 0 || exit 0
     if [ "${1:-}" != install ] && trusted; then
+        # Allow Android to create wlan0 after boot without enabling Wi-Fi ourselves.
+        if [ -f /data/adb/acedrop.enabled ]; then
+            for n in $(seq 1 20); do
+                [ -e /sys/class/net/wlan0 ] && break
+                [ "$(settings get global wifi_on)" != 1 ] && break
+                sleep 1
+            done
+        fi
         sh "$D/radio.sh" boot </dev/null >"$D/boot.log" 2>&1
     fi
-    while [ "$(stat -c %i "$0")" = "$version" ]; do
-        sleep 12
+    while [ "$(stat -c %i "$script")" = "$version" ]; do
+        if [ -f "$D/mobile.owner" ]; then sleep 3; else sleep 12; fi
+        [ "$(stat -c %i "$script")" = "$version" ] || exit 0
         [ -f "$D/mobile.owner" ] || [ -f "$D/fast.swap" ] || continue
         trusted || continue
         sh "$D/radio.sh" watch </dev/null

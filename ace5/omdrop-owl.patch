@@ -367,7 +367,7 @@ index 48050e2..fdb7f76 100644
                  let packets: Vec<&[u8]> = batch.iter().map(|q| q.packet.data.as_slice()).collect();
                  self.stats.tx_amsdu += 1;
 diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
-index e36ee90..037c419 100644
+index e36ee90..5f5d94a 100644
 --- a/crates/owly-cli/src/airdrop.rs
 +++ b/crates/owly-cli/src/airdrop.rs
 @@ -9,6 +9,14 @@
@@ -607,7 +607,10 @@ index e36ee90..037c419 100644
 +                .min(Duration::from_secs(3));
 +            if rem.is_zero() {
 +                break;
-+            }
+             }
+-            Ok(Err(e)) => return Err(e),
+-            Err(_) => {
+-                return Err(io::Error::new(
 +            match tokio::time::timeout(rem, sender.discover(addr)).await {
 +                Ok(Ok(Some(r))) => return Ok(Some((addr, r))),
 +                Ok(Ok(None)) => return Ok(None),
@@ -616,10 +619,7 @@ index e36ee90..037c419 100644
 +                    io::ErrorKind::TimedOut,
 +                    format!("/Discover {addr} timed out after {rem:?}"),
 +                )),
-             }
--            Ok(Err(e)) => return Err(e),
--            Err(_) => {
--                return Err(io::Error::new(
++            }
 +        }
 +        if tokio::time::Instant::now() >= deadline {
 +            return Err(last_err.unwrap_or_else(|| {
@@ -709,7 +709,16 @@ index e36ee90..037c419 100644
          flags,
          ..
      } = args;
-@@ -664,7 +770,7 @@ async fn run_receiver(
+@@ -659,12 +765,16 @@ async fn run_receiver(
+     let identity = Identity::load_or_generate(&state)?;
+     let mut config = Config::new(name.clone());
+     config.model_name = "Linux".into();
++    if daily() && let Ok(budget) = std::env::var("OWLY_RECEIVE_MAX") {
++        let bytes = budget.parse::<u64>().map_err(io::Error::other)?;
++        config.limits.extract.max_total = config.limits.extract.max_total.min(bytes);
++    }
+     let addr = SocketAddrV6::new(iface.addr, port, 0, iface.index);
+     let (receiver, mut events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
      tokio::spawn(receiver.run());
  
      let service_id = random_service_id()?;
@@ -718,7 +727,7 @@ index e36ee90..037c419 100644
          None
      } else {
          let service = Service {
-@@ -681,11 +787,135 @@ async fn run_receiver(
+@@ -681,11 +791,137 @@ async fn run_receiver(
                  .await?,
          )
      };
@@ -743,11 +752,13 @@ index e36ee90..037c419 100644
 +    if daily() {
 +        // Stop advertising independently of Android. A transfer already
 +        // approved may finish, but new offers are never admitted afterwards.
-+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
++        let seconds = std::env::var("OWLY_VISIBLE_SECONDS").ok()
++            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(600).clamp(1, 600);
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
 +        // /proc/uptime counts suspend time too.
 +        let uptime = || std::fs::read_to_string("/proc/uptime").ok()?
 +            .split_whitespace().next()?.parse::<f64>().ok();
-+        let end_boot = uptime().map(|t| t + 600.0);
++        let end_boot = uptime().map(|t| t + seconds as f64);
 +        let mut visible = true;
 +        let mut last_wake = None::<tokio::time::Instant>;
 +        let mut active: Option<u64> = None;

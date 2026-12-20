@@ -25,6 +25,16 @@ final class Files {
             out.write(buf,0,n);
         }
     }
+    // Cache + temporary compressed archive, or staging + public copy.
+    static long budget(Context c){
+        long free=c.getCacheDir().getUsableSpace();
+        return Math.min(16L<<30, Math.max(0, free-(512L<<20))/2);
+    }
+    static long requireSpace(Context c,long need)throws IOException{
+        long limit=budget(c);
+        if(limit==0||need<0||need>limit)throw new IOException("文件过大或存储不足，请为缓存和保存预留两份空间");
+        return limit;
+    }
     static File folder(Context c){return new File(c.getCacheDir(),"outgoing");}
     static void clear(Context c){
         File[] files=folder(c).listFiles();
@@ -36,18 +46,30 @@ final class Files {
         File dir=folder(c); dir.mkdirs();
         StringBuilder args=new StringBuilder();
         ContentResolver cr=c.getContentResolver();
+        long remaining=requireSpace(c,0);
         int i=0;
         for(Uri uri:uris){
             i++;
             if(!"content".equals(uri.getScheme()))throw new IOException("请通过系统文件选择器分享");
             String name="文件-"+i+".bin";
-            try(Cursor q=cr.query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
-                if(q!=null && q.moveToFirst()&&!q.isNull(0)) name=safe(q.getString(0));
+            try(Cursor q=cr.query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)){
+                if(q!=null && q.moveToFirst()){
+                    if(!q.isNull(0))name=safe(q.getString(0));
+                    if(q.getColumnCount()>1&&!q.isNull(1)&&q.getLong(1)>remaining)
+                        throw new IOException("所选文件过大或存储不足");
+                }
             }
             File f=new File(dir,name);
             for(int n=2;f.exists();n++) f=new File(dir,n+"-"+name);
             try(InputStream in=cr.openInputStream(uri);OutputStream out=new FileOutputStream(f)){
-                copy(in,out);
+                if(in==null)throw new IOException("无法读取所选文件");
+                byte[] buf=new byte[131072];
+                for(int n;(n=in.read(buf))!=-1;){
+                    if(Transfer.cancelled)throw new IOException("取消");
+                    remaining-=n;
+                    if(remaining<0)throw new IOException("所选文件过大或存储不足");
+                    out.write(buf,0,n);
+                }
             }
             args.append(" ").append(quote(f.getAbsolutePath()));
         }

@@ -114,7 +114,9 @@ public final class Transfer extends Service {
         public void run(){
             if(!active)return;
             if(until>0 && now()>=until && !hide){hide=true;write("hide");}
-            if(busy && now()-lastEvent>120000){cancelled=true;killJob();}
+            if(busy && !cancelled && now()-lastEvent>120000){
+                cancelled=true;killJob();receipt("传输超时","两分钟没有进度，请重新投送");
+            }
             if(until>0 && !busy)refresh();
             h.postDelayed(this,1000);
         }
@@ -174,13 +176,14 @@ public final class Transfer extends Service {
                 show("准备发送","正在读取所选文件");
                 files=Files.prepare(this,uris);check();
             }
+            long budget=receiving?Files.requireSpace(this,0):0;
             show("正在准备无线连接","保留当前网络，正在启动直连接口");
             started=true;
             Root.run("sh radio.sh start "+android.os.Process.myPid());
             check();
             String opts=" --iface awdl0 --name "+Files.quote(NAME);
             if(receiving){
-                runJob("receive"+opts+" --dir inbox --reannounce 1","");
+                runJob("receive"+opts+" --dir inbox --reannounce 1","export OWLY_RECEIVE_MAX="+budget+"; ");
             }else{
                 show("正在发现附近设备","请让接收方开启隔空投送，允许所有人");
                 ble.start(this);choosing=true;
@@ -239,6 +242,7 @@ public final class Transfer extends Service {
             }
             int rc=p.waitFor();
             check();
+            if(receiving && rc!=0)throw new IOException("无线连接发生变化或接收服务中断，请检查网络后重试");
             if((rc!=0&&!(browse&&!choice.isEmpty()))||(send&&!delivered))
                 throw new IOException(last.isEmpty()?"无线连接已关闭":last);
         }finally{
@@ -263,6 +267,10 @@ public final class Transfer extends Service {
             synchronized(this){
                 total=o.optLong("total");done=0;
                 replyId=o.getString("id");
+                try{Files.requireSpace(this,total);}
+                catch(IOException full){
+                    write("n "+replyId);clearAsk();receipt("无法接收",full.getMessage());break;
+                }
                 ask=Files.safe(o.optString("name"))+" 想发送 "+Files.safe(o.optString("file"))+
                     (o.optInt("count")>1?" 等 "+o.optInt("count")+" 项":"")+
                     (total>0?" · "+Formatter.formatFileSize(this,total):"");

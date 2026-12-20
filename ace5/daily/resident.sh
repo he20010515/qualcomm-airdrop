@@ -32,9 +32,14 @@ active5(){
     has mode=1 && has "active=$1" && has "inactive=$2" &&
         [ "$#" = 2 ] && pair
 }
+# Detect a BSSID or channel change even when wlan0 keeps its carrier.
+association(){
+    echo "$link" | sed -n -e 's/^Connected to \([^ ]*\).*/\1/p' -e 's/.*freq: \([0-9]*\).*/\1/p' | tr '\n' ','
+}
 check_net(){
     [ "$(stamp)" = "$network" ] || return 1
     link=$(iw dev wlan0 link) || return 1
+    [ "$(association)" = "$ap" ] || return 1
     case "$kind" in
         offline) echo "$link" | grep -q 'Not connected' ;;
         wifi5) echo "$link" | grep -q 'freq: 5[0-9][0-9][0-9]' &&
@@ -71,7 +76,8 @@ policy(){
         addr=$(ip -4 route show table all dev wlan0 | sed -n 's/^default via \([0-9.]*\) .*/\1/p' | head -1)
         if [ -n "$addr" ] && ping -I wlan0 -c 1 -W 1 "$addr" >/dev/null 2>&1; then gw=$addr; fi
     fi
-    echo "$boot $kind $network $high $low $gw" >fast.net.tmp
+    ap=$(association)
+    echo "$boot $kind $network $high $low $gw $ap" >fast.net.tmp
     mv fast.net.tmp fast.net
     if [ "$kind" = mlo ]; then
         mlo pin "$high" "$low" || fail "系统不允许在线调度链路"
@@ -80,7 +86,7 @@ policy(){
     check_net || fail "未能让出 2.4 GHz，保留原连接"
 }
 read_net(){
-    [ -s fast.net ] && read -r saved kind network high low gw <fast.net && [ "$saved" = "$boot" ]
+    [ -s fast.net ] && read -r saved kind network high low gw ap <fast.net && [ "$saved" = "$boot" ]
 }
 release_net(){
     if [ "$kind" = mlo ] && [ -d /sys/class/net/wlan0 ] &&
