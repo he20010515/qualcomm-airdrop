@@ -17,6 +17,7 @@ compare_file build/AceDrop.apk "$apk"
 compare_file build/daily.name daily.name
 compare_file ../ace5.sh ace5.sh
 compare_file radio.sh radio.sh
+compare_file resident.sh resident.sh
 compare_file ../dist/owly owly
 compare_file ../dist/nlvendor nlvendor
 compare_file ../dist/qca_cld3_kiwi_v2-awdl.ko qca_cld3_kiwi_v2-awdl.ko
@@ -31,15 +32,20 @@ echo "通知和蓝牙权限正常，守护锁已持有"
 root 'iw dev wlan0 link | grep -E "freq:|Not connected" || true'
 root 'if [ -f mobile.owner ] && [ "$(cut -d" " -f1 mobile.owner)" = "$(cat /proc/sys/kernel/random/boot_id)" ]; then
     if [ -f mobile.ready ]; then
-        sh ace5.sh health && echo "投送会话运行中，AWDL 状态正常"
+        sh resident.sh health && echo "投送会话运行中，AWDL 状态正常"
     else
         echo "正在切换无线状态，请稍后复查"
         exit 2
     fi
 else
     test -d /sys/module/qca_cld3_kiwi_v2 &&
-    test ! -e /sys/module/qca_cld3_kiwi_v2/parameters/awdl_status &&
+    test ! -e fast.net && test ! -e fast.swap &&
     test ! -e /sys/class/net/awdl0 && test ! -e /sys/class/net/awdlmon0 &&
     ! grep -q " /odm/bin/wlan_ko_insmod.sh " /proc/1/mountinfo &&
-    echo "待命，实验驱动和挂载均已退出，panic_on_oops=$(cat /proc/sys/kernel/panic_on_oops)"
+    echo "待命，无投送接口和临时挂载，panic_on_oops=$(cat /proc/sys/kernel/panic_on_oops)" || exit 1
+    if [ -f /sys/module/qca_cld3_kiwi_v2/parameters/awdl_enable ]; then
+        grep -qx 0 /sys/module/qca_cld3_kiwi_v2/parameters/awdl_enable || exit 1
+        echo "快速模式，定制驱动已加载，AWDL 已关闭"
+    else echo "原厂模式"; fi
+    if [ -e /data/adb/acedrop.enabled ]; then echo "已启用开机准备"; fi
 fi'

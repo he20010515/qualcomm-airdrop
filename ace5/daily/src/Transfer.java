@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 
 public final class Transfer extends Service {
-    static volatile boolean active,cancelled,receiving,busy,choosing;
+    static volatile boolean active,cancelled,receiving,busy,choosing,maintenance;
     static volatile String status="待命",detail="未向附近设备广播",ask="",ticket="";
     static volatile long until,done,total;
     static final Map<String,String> peers=new ConcurrentHashMap<>();
@@ -78,7 +78,7 @@ public final class Transfer extends Service {
     Notification current(){
         Notification.Builder b=card(RUN,summary(),detail).setOnlyAlertOnce(true).setOngoing(true);
         if(busy) b.setProgress(100,percent(),total==0);
-        if(!cancelled)b.addAction(button(busy?"取消传输":"关闭","cancel"));
+        if(!cancelled&&!maintenance)b.addAction(button(busy?"取消传输":"关闭","cancel"));
         return b.build();
     }
     static int percent(){return total>0?(int)Math.min(100,100.0*done/total):0;}
@@ -122,17 +122,19 @@ public final class Transfer extends Service {
     @Override public int onStartCommand(Intent i,int flags,int id){
         String a=i==null?"":i.getAction();
         if(active){
+            if(maintenance)return START_NOT_STICKY;
             if(a.startsWith("yes:")||a.startsWith("no:"))answer(a);
             else if(a.startsWith("pick:")&&choosing && peers.containsKey(a.substring(5))&&choice.isEmpty()){
                 choice=a.substring(5);choosing=false;killJob();
             }else if("hide".equals(a)&&busy&&receiving){
                 hide=true;write("hide");
             }else if("cancel".equals(a)||"hide".equals(a)){
-                cancelled=true;clearAsk();killJob();show("正在关闭","恢复原厂 Wi-Fi");
+                cancelled=true;clearAsk();killJob();show("正在关闭","释放投送接口");
             }
             return START_NOT_STICKY;
         }
-        if(!"browse".equals(a)&&!"receive".equals(a)){stopSelf();return START_NOT_STICKY;}
+        maintenance="prepare".equals(a)||"stock".equals(a);
+        if(!maintenance&&!"browse".equals(a)&&!"receive".equals(a)){stopSelf();return START_NOT_STICKY;}
         active=true;receiving="receive".equals(a);cancelled=busy=choosing=hide=false;
         choice="";peers.clear();until=total=done=0;
         status="准备隔空投送";detail="正在检查 Wi-Fi 与蓝牙";
@@ -142,8 +144,25 @@ public final class Transfer extends Service {
         lock.acquire(7200000);
         h.post(tick);
         ArrayList<Uri> uris=i.getParcelableArrayListExtra("items",Uri.class);
-        new Thread(()->work(uris),"transfer").start();
+        new Thread(()->{if(maintenance)configure(a);else work(uris);},"transfer").start();
         return START_NOT_STICKY;
+    }
+    private void configure(String action){
+        boolean enable="prepare".equals(action);
+        try{
+            show(enable?"正在准备快速模式":"正在恢复原厂驱动","请稍候，Wi-Fi 可能短暂重连");
+            Root.check();
+            Root.run("sh radio.sh "+(enable?"prepare":"stock"));
+            show(enable?"快速模式已就绪":"已恢复原厂驱动",enable?"开机自动准备，当前未广播":"开机准备已停用");
+        }catch(Exception e){
+            show("切换未完成",error(e));
+        }finally{
+            h.post(()->{
+                active=maintenance=false;h.removeCallbacks(tick);
+                if(lock.isHeld())lock.release();
+                stopForeground(STOP_FOREGROUND_REMOVE);refresh();stopSelf();
+            });
+        }
     }
     private void check()throws IOException{if(cancelled)throw new IOException("已取消");}
     private void work(ArrayList<Uri> uris){
@@ -155,7 +174,7 @@ public final class Transfer extends Service {
                 show("准备发送","正在读取所选文件");
                 files=Files.prepare(this,uris);check();
             }
-            show("正在准备无线连接","Wi-Fi 会短暂重连，约需半分钟");
+            show("正在准备无线连接","保留当前网络，正在启动直连接口");
             started=true;
             Root.run("sh radio.sh start "+android.os.Process.myPid());
             check();
@@ -185,7 +204,7 @@ public final class Transfer extends Service {
             ble.stop();clearAsk();busy=choosing=false;until=0;job=null;
             Files.clear(this);
             if(started){
-                show("正在恢复 Wi-Fi","即将回到日常网络");
+                show("正在关闭投送","交还无线链路控制权");
                 try{Root.run("sh radio.sh stop");}
                 catch(Exception e){result="请检查 Wi-Fi";info=error(e);receipt(result,info);}
             }

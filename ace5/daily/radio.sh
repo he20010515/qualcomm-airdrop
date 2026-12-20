@@ -3,8 +3,22 @@ set -eu
 D=/data/local/tmp/awdl
 cd "$D"
 umask 077
-export HOME=$D AWDL_MOBILE=1
-export AWDL_NAME="$(cat daily.name)"
+export HOME=$D
+# 避免守护、开机任务和前台服务同时操作无线接口。Binder 使用独立的标准输入。
+case "$1" in
+  start|stop|watch|prepare|stock|boot)
+    if [ "${RADIO_LOCKED:-}" != 1 ]; then
+        touch .transition
+        (
+            if [ "$1" != watch ]; then
+                for n in $(seq 1 25); do flock -n 0 && break; sleep .1; done
+            fi
+            flock -n 0 || { echo "无线状态切换中，请稍后重试"; exit 1; }
+            RADIO_LOCKED=1 sh radio.sh "$@" </dev/null
+        ) <.transition
+        exit $?
+    fi ;;
+esac
 boot=$(cat /proc/sys/kernel/random/boot_id)
 # 只停止自己启动的 owly，避免 PID 重用。
 stop_job() {
@@ -21,19 +35,28 @@ restore() {
     valid || return 0
     rm -f mobile.ready; echo "$boot $$ $(now)" >mobile.owner
     stop_job
-    if [ -e panic.saved ]; then sh ace5.sh restore; fi
+    sh resident.sh down
     rm -f mobile.owner mobile.ready mobile.idle
 }
 case "$1" in
+  boot)
+    valid && exit 0
+    [ -f /data/adb/acedrop.enabled ] || exit 0
+    [ ! -f fast.swap ] && [ ! -f fast.net ] || { rm -f /data/adb/acedrop.enabled; exit 1; }
+    [ -e /sys/class/net/wlan0 ] || exit 0
+    sh resident.sh prepare ;;
+  prepare|stock)
+    valid && restore
+    sh resident.sh recover
+    sh resident.sh down
+    if [ -s fast.net ] && [ "$(cut -d' ' -f1 fast.net)" != "$boot" ]; then rm -f fast.net; fi
+    sh resident.sh "$1" ;;
   start)
     if valid; then restore; fi
-    [ "$(settings get global airplane_mode_on)" = 0 ] || { echo "请关闭飞行模式"; exit 1; }
-    [ -d /sys/class/net/wlan0 ] || { echo "请先打开 Wi-Fi"; exit 1; }
-    if iw dev | grep -q 'type AP'; then echo "请先关闭热点"; exit 1; fi
-    [ ! -f /sys/module/qca_cld3_kiwi_v2/parameters/awdl_status ] || { echo "已有实验驱动，请先恢复"; exit 1; }
-    rm -f mobile.ready panic.saved mobile.idle job.pid
+    if [ -s fast.net ]; then sh resident.sh down; fi
+    rm -f mobile.ready mobile.idle job.pid
     echo "$boot $2 $(now)" > mobile.owner
-    if ! sh ace5.sh start; then restore; exit 1; fi
+    if ! sh resident.sh up; then restore; exit 1; fi
     # 短时间内重开使用同一个随机实例，减少 Finder 的重复条目。
     stamp=$(now)
     if [ ! -s mobile.instance ] || [ "$(cut -d' ' -f1 mobile.instance)" != "$boot" ] ||
@@ -43,10 +66,15 @@ case "$1" in
     fi
     touch mobile.ready
     ;;
-  stop) restore ;;
+  stop) restore; if [ -s fast.net ]; then sh resident.sh down; fi ;;
   kill) stop_job ;;
   watch)
-    valid || exit 0
+    if [ -f fast.swap ]; then sh resident.sh recover; fi
+    if ! valid; then
+        sh resident.sh down
+        rm -f mobile.owner mobile.ready mobile.idle
+        exit 0
+    fi
     read -r _ pid began < mobile.owner
     age=$(( $(now) - began ))
     if [ -e mobile.ready ]; then
@@ -61,14 +89,14 @@ case "$1" in
     if [ "$age" -gt 7200 ] || { [ "$age" -gt 90 ] && [ ! -e mobile.ready ]; } ||
        { [ -e mobile.ready ] && { [ ! -r /proc/$pid/cmdline ] ||
          ! tr '\000' '\n' </proc/$pid/cmdline | grep -qx home.ace.drop ||
-         ! sh ace5.sh health; }; }; then
+         ! sh resident.sh health; }; }; then
         restore
     fi
     ;;
   job)
     shift
     valid && [ -e mobile.ready ] || exit 1
-    sh ace5.sh health || exit 1
+    [ -e /sys/class/net/awdl0 ] || exit 1
     echo $$ >job.pid
     export OWLY_MOBILE=1 OWLY_INSTANCE="$(cut -d' ' -f3 mobile.instance)"
     exec "$D/owly" "$@"

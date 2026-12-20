@@ -48,7 +48,7 @@ public final class Main extends Activity {
         title=text(body,"",22,INK,true);sub=text(body,"",16,DIM,false);
         bar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);body.addView(bar,new LinearLayout.LayoutParams(-1,dp(18)));
         actions=new LinearLayout(this);actions.setOrientation(LinearLayout.VERTICAL);body.addView(actions);
-        TextView info=text(body,"接收的照片与视频保存在相册，其他文件保存在下载目录的 AirDrop 文件夹。开启和结束时 Wi-Fi 会短暂重连。",14,DIM,false);
+        TextView info=text(body,"接收的照片与视频保存在相册，其他文件保存在下载目录的 AirDrop 文件夹。快速模式保留当前 Wi-Fi 连接。",14,DIM,false);
         info.setPadding(0,dp(32),0,dp(12));
         if(b==null)read(getIntent());
         else{ArrayList<Uri> saved=b.getParcelableArrayList("items",Uri.class);if(saved!=null)inputs.addAll(saved);}
@@ -98,7 +98,7 @@ public final class Main extends Activity {
                 String mac=entry.getKey();
                 button(Files.safe(entry.getValue())+"    ·    "+mac.substring(12),true,()->Transfer.command(this,"pick:"+mac));
             }
-            if(!Transfer.cancelled)button(Transfer.busy?"取消传输":Transfer.receiving?"关闭接收":"取消发送",false,()->Transfer.command(this,"cancel"));
+            if(!Transfer.cancelled&&!Transfer.maintenance)button(Transfer.busy?"取消传输":Transfer.receiving?"关闭接收":"取消发送",false,()->Transfer.command(this,"cancel"));
         }else if(!permitted()){
             button("允许蓝牙和通知",true,()->requestPermissions(PERMS,2));
         }else if(!inputs.isEmpty()){
@@ -115,6 +115,12 @@ public final class Main extends Activity {
         }else{
             button("所有人可见 10 分钟",true,()->Transfer.command(this,"receive"));
             button("选择文件发送",false,this::pick);
+            button("快速模式设置",false,()->new AlertDialog.Builder(this)
+                .setTitle("快速模式")
+                .setMessage("准备后，开关投送无需重连 Wi-Fi。下次开机时会自动准备。首次准备和恢复原厂会短暂断网。恢复原厂也会关闭自动准备。")
+                .setPositiveButton("准备快速模式",(d,w)->Transfer.command(this,"prepare"))
+                .setNegativeButton("恢复原厂驱动",(d,w)->Transfer.command(this,"stock"))
+                .setNeutralButton("取消",null).show());
             button("添加到控制中心",false,this::addTile);
         }
     }

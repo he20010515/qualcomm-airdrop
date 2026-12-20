@@ -97,8 +97,81 @@ static int send_msg(int fd, u32 pid, struct sockaddr_nl *kern, void *buf, int le
     return (int)sys_sendto(fd, buf, len, 0, kern, sizeof(*kern));
 }
 
+// QCA MLO_LINK_STATE. GET responses contain a nested CONFIG list.
+// The driver can repeat (or change) the outer entry type, use the inner IDs.
+static const u8 *find_attr(const u8 *p, int len, int type, int *size) {
+    while (len >= 4) {
+        const struct nlattr *a = (const void *)p;
+        int n = a->nla_len;
+        if (n < 4 || n > len) return 0;
+        if ((a->nla_type & 0x3fff) == type) {
+            *size = n - 4;
+            return p + 4;
+        }
+        p += align4(n);
+        len -= align4(n);
+    }
+    return 0;
+}
+static int links(const u8 *p, int len) {
+    int n, k;
+    const u8 *data = find_attr(p, len, NL80211_ATTR_VENDOR_DATA, &n);
+    if (!data) return 1;
+    const u8 *mode = find_attr(data, n, 2, &k);
+    if (!mode || k != 4 || *mode > 2) return 1;
+    num_out("mode=", *mode);
+    const u8 *item = find_attr(data, n, 3, &len);
+    if (!item || !len) return 1;
+    unsigned seen=0;
+    while (len >= 4) {
+        int sz = ((const struct nlattr *)item)->nla_len;
+        if (sz < 4 || sz > len) return 1;
+        const u8 *id = find_attr(item+4, sz-4, 1, &k);
+        if (!id || k != 1 || *id > 15 || (seen & (1u << *id))) return 1;
+        seen |= 1u << *id;
+        const u8 *state = find_attr(item+4, sz-4, 2, &k);
+        if (!state || k != 4 || *state > 1) return 1;
+        num_out(*state ? "active=" : "inactive=", *id);
+        item += align4(sz);
+        len -= align4(sz);
+    }
+    return len != 0;
+}
+static int equal(const char *s,const char *t) {
+    while (*s && *s==*t) {s++; t++;}
+    return *s==*t;
+}
+static int link_id(const char *s) {
+    if (!*s || xstrlen(s)>2) return -1;
+    for (const char *q=s; *q; q++) if (*q<'0' || *q>'9') return -1;
+    int id=parse_int(s);
+    return id>15 ? -1 : id;
+}
+static int mlo_cmd(u8 *v, int *off, int argc, char **argv) {
+    int pin=equal(argv[3],"pin");
+    u32 op = !equal(argv[3],"get"), mode=pin;
+    if (argc != (pin?6:4) || (op && !pin && !equal(argv[3],"auto"))) return 2;
+    add_attr(v,off,1,&op,4);
+    if (op) add_attr(v,off,2,&mode,4);
+    if (pin) {
+        int on=link_id(argv[4]), off_id=link_id(argv[5]);
+        if (on<0 || off_id<0 || on==off_id) return 2;
+        u8 list[64]; int l=0;
+        for (int j=0;j<2;j++) {
+            u8 cfg[24]; int c=0;
+            u8 id=j?off_id:on;
+            u32 active=!j;
+            add_attr(cfg,&c,1,&id,1);
+            add_attr(cfg,&c,2,&active,4);
+            add_attr(list,&l,0x8000|(1+j),cfg,c);
+        }
+        add_attr(v,off,0x8003,list,l);
+    }
+    return 0;
+}
+
 int c_main(int argc, char **argv) {
-    if (argc < 4 || argc > 5) { string_out("usage: nlvendor <ifindex> <subcmd> <attr:val[:4]>...\n"); return 2; }
+    if (argc < 4 || argc > 6) { string_out("usage: nlvendor <ifindex> <subcmd> <attr:val[:4]>...\n"); return 2; }
     int ifindex = parse_int(argv[1]);
     int subcmd = parse_int(argv[2]);
     int fd = (int)sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
@@ -143,7 +216,9 @@ int c_main(int argc, char **argv) {
 
     /* build vendor data: QCA attrs */
     u8 vdata[1024]; int vlen = 0;
-    for (int i = 3; i < argc; i++) {
+    if (subcmd == 227) {
+        if (mlo_cmd(vdata, &vlen, argc, argv)) return 2;
+    } else for (int i = 3; i < argc; i++) {
         char *s = argv[i];
         int aid = 0, val = 0, wide = 0;
         while (*s >= '0' && *s <= '9') { aid = aid * 10 + (*s - '0'); s++; }
@@ -181,6 +256,11 @@ int c_main(int argc, char **argv) {
         num_out("vendor ack err=", err);
         sys_close(fd);
         return err ? 1 : 0;
+    }
+    if (subcmd == 227 && equal(argv[3],"get")) {
+        sys_close(fd);
+        if (rh->nlmsg_seq != 2 || rh->nlmsg_len > n || rh->nlmsg_len < 20) return 1;
+        return links(rbuf+20,rh->nlmsg_len-20);
     }
     num_out("vendor reply type=", rh->nlmsg_type);
     sys_close(fd);
