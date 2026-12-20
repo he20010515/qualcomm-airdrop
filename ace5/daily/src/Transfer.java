@@ -32,7 +32,8 @@ public final class Transfer extends Service {
     private volatile long lastEvent;
     private final Wake ble=new Wake();
     private String files;
-    private long lastUpdate,lastTick;
+    private long lastUpdate,lastTick,rateTime,rateBytes;
+    private String speed="";
     private static long now(){return SystemClock.elapsedRealtime();}
     static String summary(){
         if(until>0 && !cancelled && !busy && ticket.isEmpty()) {
@@ -309,14 +310,26 @@ public final class Transfer extends Service {
             }
             break;
         case "accepted":
-            clearAsk();busy=true;done=0;
+            clearAsk();busy=true;done=lastUpdate=rateTime=rateBytes=0;speed="";
             show(receiving?"正在接收":"正在发送","传输已开始");break;
         case "progress":
             if(!busy)break;
             done=o.getLong("bytes");total=o.optLong("total",total);
-            if(now()-lastUpdate>350){
-                detail=Formatter.formatFileSize(this,done)+(total>0?" / "+Formatter.formatFileSize(this,total):"");
-                lastUpdate=now();refresh();
+            // Outbound progress counts archive bytes queued to TLS. Ignore the
+            // initial socket fill. Only delivery confirms a completed upload.
+            long sample=now();
+            if(rateTime==0||done<rateBytes){
+                rateTime=sample;rateBytes=done;speed="";
+            }else if(sample-rateTime>=2500){
+                long bps=(done-rateBytes)*1000L/(sample-rateTime);
+                speed=" · 约 "+Formatter.formatFileSize(this,bps)+"/s";
+                rateTime=sample;rateBytes=done;
+            }
+            boolean awaiting=!receiving&&total>0&&done>=total;
+            if(sample-lastUpdate>350||awaiting){
+                detail=Formatter.formatFileSize(this,done)+(total>0?" / "+Formatter.formatFileSize(this,total):"")
+                    +(awaiting?" · 等待对方确认完成":speed);
+                lastUpdate=sample;refresh();
             }
             break;
         case "received":

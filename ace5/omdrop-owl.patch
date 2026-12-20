@@ -192,7 +192,8 @@ index 17c610c..814d78c 100644
      loop {
          let n = stream.read(&mut buf).await?;
          let result = if n == 0 {
-@@ -291,6 +296,8 @@ pub fn prepare(paths: &[PathBuf], compressor: Compressor) -> io::Result<(Offer,
+@@ -290,7 +295,9 @@ pub fn prepare(paths: &[PathBuf], compressor: Compressor) -> io::Result<(Offer,
+ 
      let mut spool = tempfile::tempfile()?;
      let mut writer = ArchiveWriter {
 -        encoder: Encoder::new(compressor, Compression::fast()),
@@ -300,6 +301,145 @@ index f0cc257..3282c11 100644
      fn service() -> Service {
          Service {
              instance: "3fa9c01b22de".into(),
+diff --git a/crates/owly-awdl/src/driver.rs b/crates/owly-awdl/src/driver.rs
+index a8867fe..9b0fe18 100644
+--- a/crates/owly-awdl/src/driver.rs
++++ b/crates/owly-awdl/src/driver.rs
+@@ -35,6 +35,10 @@ const UNICAST_HOLD_US: u64 = 2_000_000;
+ const RETRY_US: u64 = 100_000;
+ /// How soon to try again once the radio's queue was full.
+ const RETRY_PAUSE: Duration = Duration::from_micros(500);
++// Adapted from ha0xin/houji-airdrop a38ae10 (native/owly, MIT).
++// Keep the first batch conservative on a non-mmap monitor. Stop sooner
++// for a full host queue or a due availability window.
++const DRAIN_BATCH: usize = 32;
+ const STATS_EVERY: Duration = Duration::from_secs(10);
+ 
+ /// A frame heard on the air.
+@@ -54,6 +58,11 @@ pub trait Air {
+     /// frame, since the driver races it against its timers.
+     fn recv(&mut self) -> impl Future<Output = io::Result<Received>>;
+ 
++    /// Take one more ready packet without blocking. Optional for other radios.
++    fn try_recv(&mut self) -> io::Result<Option<Received>> {
++        Ok(None)
++    }
++
+     /// Hands a frame to the radio without waiting, at its rate and with or
+     /// without an ACK as it says. Gives it back when the radio's queue is
+     /// full, to be tried again; a frame the radio refuses for any other
+@@ -68,6 +77,11 @@ pub trait Netif {
+     /// loses no packet, as with [`Air::recv`].
+     fn recv(&mut self) -> impl Future<Output = io::Result<Ipv6Packet>>;
+ 
++    /// Take one more ready packet without blocking. Optional for other radios.
++    fn try_recv(&mut self) -> io::Result<Option<Ipv6Packet>> {
++        Ok(None)
++    }
++
+     /// Hands the host a packet from a peer. One it can't take now is
+     /// dropped, as a full queue would drop it.
+     fn deliver(&mut self, packet: Ipv6Packet);
+@@ -379,6 +393,54 @@ impl<A: Air, N: Netif> Driver<A, N> {
+         self.node.backlog() + self.unicast.len() < UNICAST_QUEUE
+     }
+ 
++    fn service_timer(&mut self) {
++        let now = self.now();
++        if now >= self.timer {
++            let late = now.since(self.timer);
++            self.lateness.count += 1;
++            self.lateness.total += late;
++            self.lateness.max = self.lateness.max.max(late);
++            self.handle(Input::Timer(now));
++        }
++    }
++
++    fn drain_air_rx(&mut self, first: Received) -> io::Result<()> {
++        let mut rx = first;
++        for i in 1..=DRAIN_BATCH {
++            self.handle(Input::Frame {
++                rx_time: self.now(),
++                rssi: rx.rssi,
++                bytes: &rx.bytes,
++            });
++            if i == DRAIN_BATCH || self.now() >= self.timer {
++                break;
++            }
++            let Some(next) = self.air.try_recv()? else {
++                break;
++            };
++            rx = next;
++        }
++        Ok(())
++    }
++
++    fn drain_netif_tx(&mut self, first: Ipv6Packet) -> io::Result<()> {
++        let mut packet = first;
++        for i in 1..=DRAIN_BATCH {
++            self.handle(Input::Outbound {
++                now: self.now(),
++                packet,
++            });
++            if i == DRAIN_BATCH || !self.takes_outbound() || self.now() >= self.timer {
++                break;
++            }
++            let Some(next) = self.netif.try_recv()? else {
++                break;
++            };
++            packet = next;
++        }
++        Ok(())
++    }
++
+     fn publish_peers(&self) {
+         let peers: Vec<PeerInfo> = self
+             .node
+@@ -433,37 +495,18 @@ async fn run<A: Air, N: Netif>(mut d: Driver<A, N>) -> Result<(), String> {
+             Some(retry) => d.instant(d.timer).min(retry),
+             None => d.instant(d.timer),
+         };
++        // A busy monitor must not starve host TCP packets or the slot timer.
+         tokio::select! {
+-            biased;
+             _ = d.stopped.changed() => return Ok(()),
+-            r = d.air.recv() => match r {
+-                Ok(rx) => {
+-                    let now = d.now();
+-                    d.handle(Input::Frame { rx_time: now, rssi: rx.rssi, bytes: &rx.bytes });
+-                }
+-                Err(e) => return Err(e.to_string()),
+-            },
+-            r = d.netif.recv(), if d.takes_outbound() => match r {
+-                Ok(packet) => {
+-                    let now = d.now();
+-                    d.handle(Input::Outbound { now, packet });
+-                }
+-                Err(e) => return Err(e.to_string()),
+-            },
+-            _ = tokio::time::sleep_until(wake) => {
+-                let now = d.now();
+-                if now >= d.timer {
+-                    let late = now.since(d.timer);
+-                    let l = &mut d.lateness;
+-                    l.count += 1;
+-                    l.total += late;
+-                    l.max = l.max.max(late);
+-                    d.handle(Input::Timer(now));
+-                }
+-            }
++            r = d.air.recv() => d.drain_air_rx(r.map_err(|e| e.to_string())?)
++                .map_err(|e| e.to_string())?,
++            r = d.netif.recv(), if d.takes_outbound() =>
++                d.drain_netif_tx(r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
++            _ = tokio::time::sleep_until(wake) => {},
+             _ = stats.tick() => d.log_stats(),
+             _ = peers.tick() => d.publish_peers(),
+         }
++        d.service_timer();
+         d.flush_retries();
+     }
+ }
 diff --git a/crates/owly-awdl/src/frame.rs b/crates/owly-awdl/src/frame.rs
 index 95e80d7..a969bcd 100644
 --- a/crates/owly-awdl/src/frame.rs
@@ -322,7 +462,7 @@ index 95e80d7..a969bcd 100644
  /// padding that may come before it.
  pub fn amsdu_subframe_len(packet_len: usize) -> usize {
 diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
-index 48050e2..fdb7f76 100644
+index 48050e2..29ffaba 100644
 --- a/crates/owly-awdl/src/node.rs
 +++ b/crates/owly-awdl/src/node.rs
 @@ -120,6 +120,14 @@ pub struct Config {
@@ -349,7 +489,19 @@ index 48050e2..fdb7f76 100644
              unicast_groups: false,
          }
      }
-@@ -438,7 +448,10 @@ impl Node {
+@@ -201,10 +211,8 @@ const HELD_SYNS: usize = 128;
+ /// hundreds of fakes fresher than that takes more airtime than the channel
+ /// has (SEC-11).
+ pub const MAX_PEERS: usize = 512;
+-/// Frames sent for one input at most; the rest follow half a millisecond
+-/// later, so the host's queue isn't flooded.
++/// Limit each turn, then yield without paying an extra timer tick.
+ const BURST: usize = 64;
+-const BURST_PAUSE_US: u64 = 500;
+ /// The most packets in one A-MSDU.
+ const AMSDU_PACKETS: usize = 8;
+ /// What a peer that announces no HT capabilities is assumed to take.
+@@ -438,7 +446,10 @@ impl Node {
          if rssi.is_some() {
              peer.rssi = rssi;
          }
@@ -361,7 +513,16 @@ index 48050e2..fdb7f76 100644
          if let Some(s) = advert.sync {
              peer.sync_offset_us =
                  Some(self.clock.error_tu(now, s.next_tu, s.aw_counter) * TU as i64);
-@@ -778,8 +791,11 @@ impl Node {
+@@ -607,7 +618,7 @@ impl Node {
+         self.send_multicast(now, &mut sent, out);
+         self.send_unicast(now, &mut sent, out);
+         if sent >= BURST {
+-            self.resume = Some(now.plus(BURST_PAUSE_US));
++            self.resume = Some(now);
+         }
+     }
+ 
+@@ -778,8 +789,11 @@ impl Node {
              let seq = self.next_seq();
              let awdl_seq = self.awdl_seq;
              self.awdl_seq = self.awdl_seq.wrapping_add(1);
@@ -375,7 +536,7 @@ index 48050e2..fdb7f76 100644
              self.stats.tx_multicast += 1;
              *sent += 1;
              out.push(Action::Transmit {
-@@ -841,7 +857,11 @@ impl Node {
+@@ -841,7 +855,11 @@ impl Node {
              let awdl_seq = self.awdl_seq;
              self.awdl_seq = self.awdl_seq.wrapping_add(batch.len() as u16);
              let bytes = if batch.len() == 1 {
@@ -388,8 +549,38 @@ index 48050e2..fdb7f76 100644
              } else {
                  let packets: Vec<&[u8]> = batch.iter().map(|q| q.packet.data.as_slice()).collect();
                  self.stats.tx_amsdu += 1;
+diff --git a/crates/owly-awdl/tests/driver.rs b/crates/owly-awdl/tests/driver.rs
+index a9ca201..405c06a 100644
+--- a/crates/owly-awdl/tests/driver.rs
++++ b/crates/owly-awdl/tests/driver.rs
+@@ -32,6 +32,10 @@ impl Air for MemAir {
+             .ok_or_else(|| io::Error::other("the other end went"))
+     }
+ 
++    fn try_recv(&mut self) -> io::Result<Option<Received>> {
++        Ok(self.rx.try_recv().ok())
++    }
++
+     fn send(&mut self, frame: Frame) -> Result<(), Frame> {
+         if self.full.load(Ordering::Relaxed) {
+             return Err(frame);
+@@ -66,6 +70,14 @@ impl Netif for MemNetif {
+         Ok(p)
+     }
+ 
++    fn try_recv(&mut self) -> io::Result<Option<Ipv6Packet>> {
++        let p = self.outbound.try_recv().ok();
++        if p.is_some() {
++            self.read.fetch_add(1, Ordering::Relaxed);
++        }
++        Ok(p)
++    }
++
+     fn deliver(&mut self, packet: Ipv6Packet) {
+         let _ = self.delivered.send(packet);
+     }
 diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
-index e36ee90..5f5d94a 100644
+index e36ee90..fb9b42f 100644
 --- a/crates/owly-cli/src/airdrop.rs
 +++ b/crates/owly-cli/src/airdrop.rs
 @@ -9,6 +9,14 @@
@@ -471,7 +662,36 @@ index e36ee90..5f5d94a 100644
              }
          };
          let by_peers = async {
-@@ -215,9 +241,8 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+@@ -190,6 +216,28 @@ pub async fn send(bus: Option<&str>, args: SendArgs) -> Result<ExitCode, String>
+     send_inner(bus, args).await.map_err(|e| e.to_string())
+ }
+ 
++// Daily Ace 5 only. Leave discovery, asks, and other machines untouched.
++// radio.sh also restores the slot if SIGTERM prevents Drop from running.
++const ACE_RATE: &str = "/sys/module/qca_cld3_kiwi_v2/parameters/awdl_rate_mbps";
++struct UploadRate<'a>(&'a std::path::Path);
++
++impl<'a> UploadRate<'a> {
++    fn start(path: &'a std::path::Path) -> Option<Self> {
++        if std::fs::read_to_string(path).ok()?.trim() != "6" {
++            return None;
++        }
++        std::fs::write(path, "24\n").ok()?;
++        Some(Self(path))
++    }
++}
++impl Drop for UploadRate<'_> {
++    fn drop(&mut self) {
++        if std::fs::read_to_string(self.0).is_ok_and(|v| v.trim() == "24") {
++            let _ = std::fs::write(self.0, "6\n");
++        }
++    }
++}
++
+ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+     let SendArgs {
+         on,
+@@ -215,9 +263,8 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
      let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
      let target = match mac {
          Some(mac) => {
@@ -483,7 +703,7 @@ index e36ee90..5f5d94a 100644
                  .await?
                  .ok_or_else(|| io::Error::other("the receiver at that address doesn't list us"))?;
              Listed {
-@@ -247,11 +272,16 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+@@ -247,11 +294,36 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
              .await?
          }
      };
@@ -493,14 +713,35 @@ index e36ee90..5f5d94a 100644
      eprintln!("sending to {:?} at {}", target.name, target.addr);
      let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
      let printer = tokio::spawn(async move {
-         while let Some(event) = updates.recv().await {
+-        while let Some(event) = updates.recv().await {
++        let mut rate = None;
++        loop {
++            let next = if rate.is_some() {
++                // Progress is emitted per 64 KiB written. Fall back once and
++                // stay at the basic rate for the remainder of this transfer.
++                match tokio::time::timeout(Duration::from_secs(6), updates.recv()).await {
++                    Ok(event) => event,
++                    Err(_) => {
++                        rate = None;
++                        continue;
++                    }
++                }
++            } else {
++                updates.recv().await
++            };
++            let Some(event) = next else { break };
              match event {
-+                Event::Accepted if daily() => report(json!({"event":"accepted"})),
++                Event::Accepted if daily() => {
++                    if std::env::var("OWLY_ACE_UPLOAD").as_deref() == Ok("1") {
++                        rate = UploadRate::start(std::path::Path::new(ACE_RATE));
++                    }
++                    report(json!({"event":"accepted"}));
++                }
 +                Event::Progress(p) if daily() => report(json!({"event":"progress","bytes":p.sent,"total":p.total})),
                  Event::Accepted => eprintln!("accepted"),
                  Event::Progress(p) => eprint!("\r{} / {} bytes", p.sent, p.total),
              }
-@@ -302,17 +332,47 @@ impl Interface {
+@@ -302,17 +374,47 @@ impl Interface {
      }
  }
  
@@ -552,7 +793,7 @@ index e36ee90..5f5d94a 100644
          let conn = api::connect(bus)
              .await
              .map_err(|e| format!("owlyd can't be reached ({e})"))?;
-@@ -327,16 +387,25 @@ impl Lease {
+@@ -327,16 +429,25 @@ impl Lease {
                  link.interface
              ));
          }
@@ -584,7 +825,7 @@ index e36ee90..5f5d94a 100644
      }
  }
  
-@@ -365,6 +434,11 @@ fn parse_flags(text: &str) -> Result<u32, String> {
+@@ -365,6 +476,11 @@ fn parse_flags(text: &str) -> Result<u32, String> {
  }
  
  fn random_service_id() -> io::Result<String> {
@@ -596,7 +837,7 @@ index e36ee90..5f5d94a 100644
      let mut bytes = [0; 6];
      getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
      Ok(mdns::service_id(bytes))
-@@ -408,32 +482,49 @@ async fn advertise(skip: bool) -> Option<Registration> {
+@@ -408,32 +524,49 @@ async fn advertise(skip: bool) -> Option<Registration> {
  /// iPhone opens its port only once our BLE advert has woken it: in legacy's
  /// run that worked, 14.8 s after the advert started. Until then it refuses
  /// the connection, or doesn't answer at all.
@@ -662,7 +903,7 @@ index e36ee90..5f5d94a 100644
      }
  }
  
-@@ -537,26 +628,40 @@ async fn discover_peers(
+@@ -537,26 +670,40 @@ async fn discover_peers(
              if tried.insert(mac) {
                  eprintln!("trying AWDL peer {mac}");
              }
@@ -723,7 +964,7 @@ index e36ee90..5f5d94a 100644
              }
          }
          tokio::time::sleep(Duration::from_millis(500)).await;
-@@ -648,6 +753,7 @@ async fn run_receiver(
+@@ -648,6 +795,7 @@ async fn run_receiver(
          port,
          accept,
          no_mdns,
@@ -731,7 +972,7 @@ index e36ee90..5f5d94a 100644
          flags,
          ..
      } = args;
-@@ -659,12 +765,16 @@ async fn run_receiver(
+@@ -659,12 +807,16 @@ async fn run_receiver(
      let identity = Identity::load_or_generate(&state)?;
      let mut config = Config::new(name.clone());
      config.model_name = "Linux".into();
@@ -749,7 +990,7 @@ index e36ee90..5f5d94a 100644
          None
      } else {
          let service = Service {
-@@ -681,11 +791,137 @@ async fn run_receiver(
+@@ -681,11 +833,137 @@ async fn run_receiver(
                  .await?,
          )
      };
@@ -887,6 +1128,32 @@ index e36ee90..5f5d94a 100644
      let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
      loop {
          let event = tokio::select! {
+@@ -754,6 +1032,25 @@ async fn run_receiver(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn upload_rate_is_scoped_and_respects_overrides() {
++        let path = std::env::temp_dir().join(format!("owly-rate-{}", std::process::id()));
++        let mut file = std::fs::File::create_new(&path).unwrap();
++        std::io::Write::write_all(&mut file, b"6\n").unwrap();
++        let get = || std::fs::read_to_string(&path).unwrap();
++        {
++            let _fast = UploadRate::start(&path).unwrap();
++            assert_eq!(get(), "24\n");
++        }
++        assert_eq!(get(), "6\n");
++        let fast = UploadRate::start(&path).unwrap();
++        std::fs::write(&path, "12\n").unwrap();
++        drop(fast);
++        assert!(UploadRate::start(&path).is_none());
++        assert_eq!(get(), "12\n");
++        std::fs::remove_file(path).unwrap();
++    }
++
+     #[test]
+     fn straight_and_curly_apostrophes_name_the_same_receiver() {
+         assert!(same_name("Jane's iPhone", "Jane's iPhone"));
 diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
 index d2bcdd3..3a5b2d9 100644
 --- a/crates/owly-cli/src/main.rs
@@ -1133,3 +1400,93 @@ index 0000000..6e8056d
 +    node.stop();
 +    Ok(code)
 +}
+diff --git a/crates/owly-radio/src/native.rs b/crates/owly-radio/src/native.rs
+index 02dac1c..0184e1b 100644
+--- a/crates/owly-radio/src/native.rs
++++ b/crates/owly-radio/src/native.rs
+@@ -113,28 +113,27 @@ struct Monitor {
+ impl Air for Monitor {
+     async fn recv(&mut self) -> io::Result<Received> {
+         loop {
+-            let mut guard = self.fd.readable().await?;
+-            let read = guard.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), &mut self.buf)?));
+-            match read {
+-                Ok(Ok(n)) => {
+-                    if let Some(rx) = radiotap::parse(&self.buf[..n]) {
+-                        return Ok(Received {
+-                            bytes: rx.frame.to_vec(),
+-                            rssi: rx.rssi,
+-                        });
+-                    }
+-                }
+-                Ok(Err(e)) => {
+-                    return Err(io::Error::new(
+-                        e.kind(),
+-                        format!("the monitor interface failed: {e}"),
+-                    ));
+-                }
+-                Err(_would_block) => {}
++            self.fd.readable().await?.retain_ready();
++            if let Some(packet) = self.try_recv()? {
++                return Ok(packet);
+             }
+         }
+     }
+ 
++    fn try_recv(&mut self) -> io::Result<Option<Received>> {
++        let n = match self.fd.try_io(tokio::io::Interest::READABLE, |fd| {
++            Ok(nix::unistd::read(fd, &mut self.buf)?)
++        }) {
++            Ok(n) => n,
++            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
++            Err(e) => return Err(e),
++        };
++        Ok(radiotap::parse(&self.buf[..n]).map(|rx| Received {
++            bytes: rx.frame.to_vec(),
++            rssi: rx.rssi,
++        }))
++    }
++
+     fn send(&mut self, frame: Frame) -> Result<(), Frame> {
+         let mut buf = radiotap::tx_header(frame.rate, frame.no_ack);
+         buf.extend_from_slice(&frame.bytes);
+@@ -161,25 +160,24 @@ struct Tap {
+ impl Netif for Tap {
+     async fn recv(&mut self) -> io::Result<Ipv6Packet> {
+         loop {
+-            let mut guard = self.fd.readable().await?;
+-            let read = guard.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), &mut self.buf)?));
+-            match read {
+-                Ok(Ok(n)) => {
+-                    if let Some(packet) = Ipv6Packet::from_ethernet(&self.buf[..n]) {
+-                        return Ok(packet);
+-                    }
+-                }
+-                Ok(Err(e)) => {
+-                    return Err(io::Error::new(
+-                        e.kind(),
+-                        format!("{} failed: {e}", self.name),
+-                    ));
+-                }
+-                Err(_would_block) => {}
++            self.fd.readable().await?.retain_ready();
++            if let Some(packet) = self.try_recv()? {
++                return Ok(packet);
+             }
+         }
+     }
+ 
++    fn try_recv(&mut self) -> io::Result<Option<Ipv6Packet>> {
++        let n = match self.fd.try_io(tokio::io::Interest::READABLE, |fd| {
++            Ok(nix::unistd::read(fd, &mut self.buf)?)
++        }) {
++            Ok(n) => n,
++            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
++            Err(e) => return Err(e),
++        };
++        Ok(Ipv6Packet::from_ethernet(&self.buf[..n]))
++    }
++
+     fn deliver(&mut self, packet: Ipv6Packet) {
+         let frame = packet.to_ethernet();
+         if let Err(e) = nix::unistd::write(self.fd.get_ref(), &frame)

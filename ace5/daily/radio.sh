@@ -31,10 +31,19 @@ stop_job() {
 }
 now() { cut -d. -f1 /proc/uptime; }
 valid() { [ -f mobile.owner ] && [ "$(cut -d' ' -f1 mobile.owner)" = "$boot" ]; }
+rate=/sys/module/qca_cld3_kiwi_v2/parameters/awdl_rate_mbps
+reset_rate() {
+    [ -e mobile.rate ] || return 0
+    if [ -f "$rate" ] && [ "$(cat "$rate")" = 24 ]; then
+        echo 6 >"$rate" || return 0
+    fi
+    rm -f mobile.rate
+}
 restore() {
     valid || return 0
     rm -f mobile.ready; echo "$boot $$ $(now)" >mobile.owner
     stop_job
+    reset_rate
     sh resident.sh down
     rm -f mobile.owner mobile.ready mobile.idle mobile.receive
 }
@@ -53,6 +62,7 @@ case "$1" in
     sh resident.sh "$1" ;;
   start)
     if valid; then restore; fi
+    reset_rate
     if [ -s fast.net ]; then sh resident.sh down; fi
     rm -f mobile.ready mobile.idle mobile.receive job.pid
     echo "$boot $2 $(now)" > mobile.owner
@@ -103,6 +113,10 @@ case "$1" in
     [ -e /sys/class/net/awdl0 ] || exit 1
     echo $$ >job.pid
     if [ "$1" = receive ]; then touch mobile.receive; fi
+    if [ "$1" = send ] && [ -w "$rate" ] && [ "$(cat "$rate")" = 6 ]; then
+        touch mobile.rate
+        export OWLY_ACE_UPLOAD=1
+    fi
     export TMPDIR="$D" OWLY_MOBILE=1 OWLY_INSTANCE="$(cut -d' ' -f3 mobile.instance)"
     exec "$D/owly" "$@"
     ;;
