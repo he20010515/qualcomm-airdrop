@@ -17,7 +17,12 @@ public final class Main extends Activity {
     LinearLayout actions;
     TextView title,sub;
     ProgressBar bar;
-    String last="";
+    String last="",request="",problem="",sharedText="";
+    long retryAt;
+    boolean pending(){return !request.isEmpty();}
+    void resetShare(){
+        request=problem=sharedText=last="";inputs.clear();retryAt=0;
+    }
     static final int INK=0xff122344, BLUE=0xff175bd8, DIM=0xff50617a;
     static final String[] PERMS={Manifest.permission.POST_NOTIFICATIONS,Manifest.permission.BLUETOOTH_CONNECT,Manifest.permission.BLUETOOTH_ADVERTISE};
     int dp(int i){return Math.round(getResources().getDisplayMetrics().density*i);}
@@ -50,27 +55,72 @@ public final class Main extends Activity {
         actions=new LinearLayout(this);actions.setOrientation(LinearLayout.VERTICAL);body.addView(actions);
         TextView info=text(body,"接收的照片与视频保存在相册，其他文件保存在下载目录的 AirDrop 文件夹。快速模式保留当前 Wi-Fi 连接。",14,DIM,false);
         info.setPadding(0,dp(32),0,dp(12));
-        if(b==null)read(getIntent());
-        else{ArrayList<Uri> saved=b.getParcelableArrayList("items",Uri.class);if(saved!=null)inputs.addAll(saved);}
+        if(b==null){
+            if(isShare(getIntent()))read(getIntent());
+        }else{
+            ArrayList<Uri> saved=b.getParcelableArrayList("items",Uri.class);
+            if(saved!=null)inputs.addAll(saved);
+            request=b.getString("request","");problem=b.getString("problem","");
+            sharedText=b.getString("text","");
+        }
         if(!permitted())requestPermissions(PERMS,2);
         else if(Standby.enabled(this)&&Standby.state.isEmpty())Standby.resume(this);
     }
-    @Override public void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);b.putParcelableArrayList("items",inputs);}
-    @Override protected void onNewIntent(Intent i){super.onNewIntent(i);if(i.getClipData()!=null)read(i);}
+    @Override public void onSaveInstanceState(Bundle b){
+        super.onSaveInstanceState(b);b.putParcelableArrayList("items",inputs);
+        b.putString("request",request);b.putString("problem",problem);b.putString("text",sharedText);
+    }
+    boolean isShare(Intent i){
+        return Intent.ACTION_SEND.equals(i.getAction())||Intent.ACTION_SEND_MULTIPLE.equals(i.getAction());
+    }
+    @Override protected void onNewIntent(Intent i){
+        super.onNewIntent(i);
+        if(isShare(i)){setIntent(i);read(i);}
+    }
     void read(Intent i){
-        inputs.clear();
-        if(i.getClipData()!=null)for(int j=0;j<i.getClipData().getItemCount();j++){
-            Uri uri=i.getClipData().getItemAt(j).getUri();
-            if(uri!=null && "content".equals(uri.getScheme()))inputs.add(uri);
-        }
-        if(inputs.isEmpty()&&i.getData()!=null&&"content".equals(i.getData().getScheme()))inputs.add(i.getData());
-        if(inputs.isEmpty()&&Intent.ACTION_SEND.equals(i.getAction())){
-            Uri uri=i.getParcelableExtra(Intent.EXTRA_STREAM,Uri.class);if(uri!=null)inputs.add(uri);
-        }
-        if(inputs.isEmpty()&&Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())){
-            ArrayList<Uri> items=i.getParcelableArrayListExtra(Intent.EXTRA_STREAM,Uri.class);if(items!=null)inputs.addAll(items);
-        }
-        last="";
+        resetShare();
+        try{
+            ClipData clip=i.getClipData();
+            if(clip!=null)for(int j=0;j<clip.getItemCount();j++){
+                Uri uri=clip.getItemAt(j).getUri();
+                if(uri!=null)inputs.add(uri);
+            }
+            if(inputs.isEmpty()&&i.getData()!=null)inputs.add(i.getData());
+            if(inputs.isEmpty()&&Intent.ACTION_SEND.equals(i.getAction())){
+                Uri uri=i.getParcelableExtra(Intent.EXTRA_STREAM,Uri.class);if(uri!=null)inputs.add(uri);
+            }
+            if(inputs.isEmpty()&&Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())){
+                ArrayList<Uri> items=i.getParcelableArrayListExtra(Intent.EXTRA_STREAM,Uri.class);if(items!=null)inputs.addAll(items);
+            }
+            if(inputs.size()>100){problem="一次最多选择 100 个文件";return;}
+            for(Uri u:inputs)if(u==null||!"content".equals(u.getScheme()))throw new IllegalArgumentException();
+            if(inputs.isEmpty()){
+                if(!Intent.ACTION_SEND.equals(i.getAction())||i.hasExtra(Intent.EXTRA_STREAM))throw new IllegalArgumentException();
+                CharSequence t=i.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                if(t==null&&clip!=null&&clip.getItemCount()==1)t=clip.getItemAt(0).getText();
+                if(t==null||t.length()==0)throw new IllegalArgumentException();
+                if(t.length()>65536){problem="请将较长的文字保存为文件后分享";return;}
+                sharedText=t.toString();
+            }
+            request=UUID.randomUUID().toString();
+        }catch(RuntimeException e){resetShare();problem="未取得可读取的文件，请重新选择";}
+    }
+    void advanceShare(){
+        if(!pending())return;
+        // Do not lose an intent if standby wins the race to start the service.
+        if(request.equals(Transfer.browseId)){resetShare();return;}
+        if(!permitted()||Transfer.maintenance||Transfer.busy||!Transfer.ticket.isEmpty()||Transfer.cancelled&&Transfer.active)return;
+        long now=SystemClock.elapsedRealtime();
+        if(now<retryAt)return;
+        retryAt=now+1000;
+        try{
+            if(Transfer.active){
+                if(Transfer.receiving||Transfer.choosing)Transfer.command(this,"yieldForShare");
+            }else{
+                Standby.pause(false);
+                Transfer.share(this,new ArrayList<>(inputs),sharedText.isEmpty()?null:sharedText,request);
+            }
+        }catch(RuntimeException e){resetShare();problem="无法读取分享内容，请重新选择文件";}
     }
     void pick(){
         Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
@@ -115,14 +165,26 @@ public final class Main extends Activity {
         }).start();
     }
     void render(){
+        advanceShare();
         boolean active=Transfer.active;
         boolean smart=Standby.enabled(this);
-        title.setText(!active&&!inputs.isEmpty()?"已选择 "+inputs.size()+" 项":Transfer.summary());
-        sub.setText(!active&&!inputs.isEmpty()?"先寻找设备，点选接收方后才会发送。":(!active&&smart&&Transfer.status.equals("待命")?Standby.state:Transfer.detail));
+        boolean waiting=pending()&&active&&(Transfer.busy||Transfer.maintenance||!Transfer.ticket.isEmpty()
+                ||(!Transfer.receiving&&!Transfer.choosing&&!Transfer.cancelled));
+        boolean switching=pending()&&!waiting;
+        String what=sharedText.isEmpty()?inputs.size()+" 个文件":"分享的文本.txt";
+        title.setText(switching?"正在准备发送":!active&&!problem.isEmpty()?"无法分享":Transfer.summary());
+        if(switching)sub.setText(what+" · "+(permitted()?"即将查找附近设备":"请先允许蓝牙和通知"));
+        else if(!active&&!problem.isEmpty())sub.setText(problem);
+        else sub.setText((!active&&smart&&Transfer.status.equals("待命")?Standby.state:Transfer.detail)
+            +(waiting?"\n待发送 "+what+"，当前任务结束后查找设备":""));
         bar.setVisibility(Transfer.busy?View.VISIBLE:View.GONE);bar.setIndeterminate(Transfer.total==0);bar.setProgress(Transfer.percent());
-        String key=smart+"|"+active+"|"+Transfer.choosing+"|"+Transfer.peers.size()+"|"+Transfer.ticket+"|"+inputs.size()+"|"+permitted()+"|"+Transfer.busy+"|"+Transfer.cancelled;
+        String key=request+"|"+problem+"|"+switching+"|"+Transfer.browseId+"|"+Transfer.receiving+"|"+smart+"|"+active+"|"+Transfer.choosing+"|"+Transfer.peers.size()+"|"+Transfer.ticket+"|"+inputs.size()+"|"+permitted()+"|"+Transfer.busy+"|"+Transfer.cancelled;
         if(last.equals(key))return;last=key;actions.removeAllViews();
-        if(active){
+        if(active&&!problem.isEmpty())text(actions,problem,16,DIM,false);
+        if(switching){
+            if(!permitted())button("允许蓝牙和通知",true,()->requestPermissions(PERMS,2));
+            button("取消本次分享",false,this::resetShare);
+        }else if(active){
             String ticket=Transfer.ticket;
             if(!ticket.isEmpty()){
                 button("接受",true,()->Transfer.command(this,"yes:"+ticket));
@@ -130,22 +192,19 @@ public final class Main extends Activity {
             }
             if(Transfer.choosing)for(Map.Entry<String,String> entry:new TreeMap<>(Transfer.peers).entrySet()){
                 String mac=entry.getKey();
-                button(Files.safe(entry.getValue())+"    ·    "+mac.substring(12),true,()->Transfer.command(this,"pick:"+mac));
+                String id=Transfer.browseId;
+                button(Files.safe(entry.getValue())+"    ·    "+mac.substring(12),true,()->startService(
+                    new Intent(this,Transfer.class).setAction("pick:"+mac).putExtra("request",id)));
             }
+            if(waiting)button("取消待发送内容",false,this::resetShare);
+            else if(Transfer.receiving&&!Transfer.busy&&ticket.isEmpty()&&!Transfer.cancelled)
+                button("选择文件发送",true,this::pick);
             if(!Transfer.cancelled&&!Transfer.maintenance)button(Transfer.busy?"取消传输":Transfer.receiving?"关闭接收":"取消发送",false,()->Transfer.command(this,"cancel"));
         }else if(!permitted()){
             button("允许蓝牙和通知",true,()->requestPermissions(PERMS,2));
-        }else if(!inputs.isEmpty()){
-            button("查找附近设备",true,()->{
-                try{
-                    Transfer.share(this,new ArrayList<>(inputs));
-                    inputs.clear();
-                }catch(SecurityException e){
-                    Toast.makeText(this,"未获得读取权限，请点「重新选择文件」后再试",Toast.LENGTH_LONG).show();
-                }
-            });
-            button("重新选择文件",false,this::pick);
-            button("取消",false,()->inputs.clear());
+        }else if(!problem.isEmpty()){
+            button("重新选择文件",true,this::pick);
+            button("取消",false,this::resetShare);
         }else{
             button("所有人可见 10 分钟",true,()->Transfer.command(this,"receive"));
             button("选择文件发送",false,this::pick);

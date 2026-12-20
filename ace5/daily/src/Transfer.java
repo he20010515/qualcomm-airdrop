@@ -17,6 +17,7 @@ import org.json.JSONObject;
 public final class Transfer extends Service {
     static volatile boolean automatic,active,cancelled,receiving,busy,choosing,maintenance;
     static volatile String status="待命",detail="未向附近设备广播",ask="",ticket="";
+    static String browseId=""; // Main thread only. Acknowledges a share accepted by this service.
     static volatile long until,done,total;
     static final Map<String,String> peers=new ConcurrentHashMap<>();
     static final String NAME=Device.NAME;
@@ -34,7 +35,7 @@ public final class Transfer extends Service {
     private long lastUpdate,lastTick;
     private static long now(){return SystemClock.elapsedRealtime();}
     static String summary(){
-        if(until>0 && !busy && ticket.isEmpty()) {
+        if(until>0 && !cancelled && !busy && ticket.isEmpty()) {
             long left=Math.max(0,(until-now()+999)/1000);
             return String.format(Locale.ROOT,(automatic?"自动可见":"所有人")+" · %02d:%02d",left/60,left%60);
         }
@@ -50,11 +51,15 @@ public final class Transfer extends Service {
         Intent i=new Intent(c,Transfer.class).setAction(action);
         if("receive".equals(action)||"nearby".equals(action))c.startForegroundService(i);else c.startService(i);
     }
-    static void share(Context c,ArrayList<Uri> u){
+    static void share(Context c,ArrayList<Uri> u,String text,String id){
         Intent i=new Intent(c,Transfer.class).setAction("browse").putParcelableArrayListExtra("items",u);
-        ClipData data=ClipData.newRawUri("file",u.get(0));
-        for(int j=1;j<u.size();j++) data.addItem(new ClipData.Item(u.get(j)));
-        i.setClipData(data);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        i.putExtra("request",id);
+        if(u.isEmpty())i.putExtra("text",text);
+        else{
+            ClipData data=ClipData.newRawUri("file",u.get(0));
+            for(int j=1;j<u.size();j++) data.addItem(new ClipData.Item(u.get(j)));
+            i.setClipData(data);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        }
         c.startForegroundService(i);
     }
     @Override public IBinder onBind(Intent i){return null;}
@@ -97,8 +102,17 @@ public final class Transfer extends Service {
         if(action.startsWith("yes:") && getSystemService(KeyguardManager.class).isDeviceLocked())return;
         String[] parts=action.split(":",2);
         if(parts.length!=2||!parts[1].equals(ticket)||ticket.isEmpty()) return;
+        // Reserve the receiver until the native accepted/failed event arrives.
+        if("yes".equals(parts[0])){busy=true;lastEvent=now();}
         write(("yes".equals(parts[0])?"y ":"n ")+replyId);
         clearAsk();
+    }
+    private synchronized void yieldForShare(){
+        // Recheck under the same lock as ask/answer. Never preempt a user decision.
+        if(cancelled||maintenance||busy||!ticket.isEmpty())return;
+        if(!receiving&&(!choosing||!choice.isEmpty()))return;
+        cancelled=true;choosing=false;until=0;
+        killJob();show("正在切换到发送","即将查找附近设备");
     }
     private void write(String text){
         try{Process p=job;if(p!=null){p.getOutputStream().write((text+"\n").getBytes("UTF-8"));p.getOutputStream().flush();}}
@@ -122,7 +136,7 @@ public final class Transfer extends Service {
             if(receiving && busy && !cancelled && current-lastEvent>120000){
                 cancelled=true;killJob();receipt("传输超时","两分钟没有进度，请重新投送");
             }
-            if(until>0 && !busy)refresh();
+            if(until>0 && !cancelled && !busy)refresh();
             h.postDelayed(this,1000);
         }
     };
@@ -131,8 +145,10 @@ public final class Transfer extends Service {
         if(active){
             if(maintenance)return START_NOT_STICKY;
             if(a.startsWith("yes:")||a.startsWith("no:"))answer(a);
-            else if(a.startsWith("pick:")&&choosing && peers.containsKey(a.substring(5))&&choice.isEmpty()){
-                choice=a.substring(5);choosing=false;killJob();
+            else if("yieldForShare".equals(a))yieldForShare();
+            else if(a.startsWith("pick:")&&choosing&&!cancelled&&browseId.equals(i.getStringExtra("request"))
+                    &&peers.containsKey(a.substring(5))&&choice.isEmpty()){
+                choice=a.substring(5);choosing=false;show("正在连接接收设备",Files.safe(peers.get(choice)));killJob();
             }else if("hide".equals(a)&&busy&&receiving){
                 hide=true;write("hide");
             }else if("cancel".equals(a)||"hide".equals(a)){
@@ -143,6 +159,7 @@ public final class Transfer extends Service {
         maintenance="prepare".equals(a)||"stock".equals(a);
         automatic="nearby".equals(a)&&Standby.enabled(this);
         if(!maintenance&&!automatic&&!"browse".equals(a)&&!"receive".equals(a)){stopSelf();return START_NOT_STICKY;}
+        if("browse".equals(a))browseId=i.getStringExtra("request");
         active=true;receiving=automatic||"receive".equals(a);cancelled=busy=choosing=hide=false;
         choice="";peers.clear();until=total=done=0;
         status="准备隔空投送";detail="正在检查 Wi-Fi 与蓝牙";
@@ -152,7 +169,7 @@ public final class Transfer extends Service {
         lock.acquire(7200000);
         h.post(tick);
         ArrayList<Uri> uris=i.getParcelableArrayListExtra("items",Uri.class);
-        new Thread(()->{if(maintenance)configure(a);else work(uris);},"transfer").start();
+        new Thread(()->{if(maintenance)configure(a);else work(uris,i.getStringExtra("text"));},"transfer").start();
         return START_NOT_STICKY;
     }
     private void configure(String action){
@@ -174,14 +191,14 @@ public final class Transfer extends Service {
         }
     }
     private void check()throws IOException{if(cancelled)throw new IOException("已取消");}
-    private void work(ArrayList<Uri> uris){
+    private void work(ArrayList<Uri> uris,String text){
         String result="待命",info="接收已关闭";
         boolean started=false;
         try{
             Root.check();check();
             if(!receiving){
                 show("准备发送","正在读取所选文件");
-                files=Files.prepare(this,uris);check();
+                files=text==null?Files.prepare(this,uris):Files.prepareText(this,text);check();
             }
             long budget=receiving?Files.requireSpace(this,0):0;
             show("正在准备无线连接","保留当前网络，正在启动直连接口");
@@ -194,7 +211,7 @@ public final class Transfer extends Service {
             if(receiving){
                 runJob("receive"+opts+" --dir inbox --reannounce 1","export OWLY_RECEIVE_MAX="+budget+" OWLY_VISIBLE_SECONDS="+(automatic?45:600)+"; ");
             }else{
-                show("正在发现附近设备","请让接收方开启隔空投送，允许所有人");
+                show("正在发现附近设备","请让对方解锁，打开隔空投送并选择「所有人」");
                 ble.start(this);choosing=true;
                 runJob("browse"+opts+" --no-ble --seconds 30","");
                 check();
@@ -270,10 +287,11 @@ public final class Transfer extends Service {
             if(!m.matches("([0-9a-f]{2}:){5}[0-9a-f]{2}")||m.equals("02:17:f2:60:00:03")
                     ||name.length()>160||name.trim().isEmpty()||name.indexOf(0)>=0)break;
             peers.putIfAbsent(m,name);
-            if(choosing)show("选择接收设备","已发现 "+peers.size()+" 台 · 点此选择");
+            if(choosing)show("选择接收设备","已发现 "+peers.size()+" 台 · 点下方设备发送");
             break;
         case "ask":
             synchronized(this){
+                if(cancelled)break;
                 total=o.optLong("total");done=0;
                 replyId=o.getString("id");
                 try{Files.requireSpace(this,total);}
@@ -308,7 +326,7 @@ public final class Transfer extends Service {
             busy=false;
             receipt("已收到",saved+" · AirDrop");
             show("已收到",saved+" · 已保存");break;
-        case "withdrawn":clearAsk();show("接收已开启","上个请求已结束，等待新的投送");break;
+        case "withdrawn":busy=false;clearAsk();show("接收已开启","上个请求已结束，等待新的投送");break;
         case "failed":
             busy=false;clearAsk();receipt("接收未完成",o.optString("reason"));
             show("接收已开启","等待新的投送");break;

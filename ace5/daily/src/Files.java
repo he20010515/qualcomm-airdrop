@@ -40,6 +40,15 @@ final class Files {
         File[] files=folder(c).listFiles();
         if(files!=null) for(File f:files) f.delete();
     }
+    static String prepareText(Context c,String text)throws IOException{
+        if(text.isEmpty()||text.length()>65536)throw new IOException("请将较长的文字保存为文件后分享");
+        byte[] bytes=text.getBytes("UTF-8");
+        requireSpace(c,bytes.length);
+        clear(c);folder(c).mkdirs();
+        File f=new File(folder(c),"分享的文本.txt");
+        try(OutputStream out=new FileOutputStream(f)){out.write(bytes);}
+        return " "+quote(f.getAbsolutePath());
+    }
     static String prepare(Context c,ArrayList<Uri> uris) throws Exception {
         if(uris==null||uris.isEmpty()||uris.size()>100)throw new IOException("请选择 1 至 100 个文件");
         clear(c);
