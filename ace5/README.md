@@ -1,5 +1,7 @@
 # 一加 Ace 5 原生隔空投送
 
+**手机日用版**　[控制中心、系统分享、十分钟接收和开机待命](daily/README.md)。以下为命令行验证和构建记录。
+
 2026-12-20 实测。手机是 PKG110、Android 15、SM8650、WCN7851、`kiwi_v2`、qcacld 5.2.1.92C、`6.1.75-android14-OP-WILD`，KernelSU-Next 33497，SELinux Enforcing。Mac 为 macOS 27.2.1。Finder 在「其他设备」显示 **OnePlus Ace 5**。Mac 端使用系统隔空投送，手机端用 `owly` 命令行。
 
 | 方向 | 第一轮 | 整理版复测 | 整理版两端一致的 SHA-256 |

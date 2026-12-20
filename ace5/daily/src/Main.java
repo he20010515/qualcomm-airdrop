@@ -1,0 +1,117 @@
+package home.ace.drop;
+import android.Manifest;
+import android.app.*;
+import android.app.StatusBarManager;
+import android.content.*;
+import android.graphics.*;
+import android.graphics.drawable.*;
+import android.net.Uri;
+import android.os.*;
+import android.view.*;
+import android.widget.*;
+import java.util.*;
+
+public final class Main extends Activity {
+    final Handler h=new Handler(Looper.getMainLooper());
+    final ArrayList<Uri> inputs=new ArrayList<>();
+    LinearLayout actions;
+    TextView title,sub;
+    ProgressBar bar;
+    String last="";
+    static final int INK=0xff122344, BLUE=0xff175bd8, DIM=0xff50617a;
+    static final String[] PERMS={Manifest.permission.POST_NOTIFICATIONS,Manifest.permission.BLUETOOTH_CONNECT,Manifest.permission.BLUETOOTH_ADVERTISE};
+    int dp(int i){return Math.round(getResources().getDisplayMetrics().density*i);}
+    TextView text(LinearLayout parent,String label,int size,int color,boolean bold){
+        TextView t=new TextView(this); t.setText(label);t.setTextColor(color);t.setTextSize(size);
+        if(bold)t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setPadding(0,dp(6),0,dp(6));parent.addView(t);return t;
+    }
+    void button(String label,boolean primary,Runnable run){
+        TextView t=text(actions,label,17,primary?Color.WHITE:BLUE,true);
+        t.setPadding(dp(14),dp(16),dp(14),dp(16));t.setGravity(Gravity.CENTER);
+        GradientDrawable bg=new GradientDrawable();bg.setCornerRadius(dp(18));bg.setColor(primary?BLUE:0xffe2ebff);
+        t.setBackground(new RippleDrawable(android.content.res.ColorStateList.valueOf(0x22111a33),bg,null));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=dp(12);t.setLayoutParams(lp);
+        t.setOnClickListener(v->run.run());
+    }
+    boolean permitted(){for(String p:PERMS)if(checkSelfPermission(p)!=0)return false;return true;}
+    @Override protected void onCreate(Bundle b){
+        super.onCreate(b);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        ScrollView scroll=new ScrollView(this);scroll.setBackgroundColor(0xfff6f8ff);
+        LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(24),dp(66),dp(24),dp(50));scroll.addView(body);setContentView(scroll);
+        text(body,"隔空投送",32,INK,true);
+        text(body,Transfer.NAME,16,DIM,false);
+        ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.drop);icon.setColorFilter(BLUE);
+        icon.setPadding(0,dp(22),0,dp(22));body.addView(icon,new LinearLayout.LayoutParams(-1,dp(140)));
+        title=text(body,"",22,INK,true);sub=text(body,"",16,DIM,false);
+        bar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);body.addView(bar,new LinearLayout.LayoutParams(-1,dp(18)));
+        actions=new LinearLayout(this);actions.setOrientation(LinearLayout.VERTICAL);body.addView(actions);
+        TextView info=text(body,"接收的照片与视频保存在相册，其他文件保存在下载目录的 AirDrop 文件夹。开启和结束时 Wi-Fi 会短暂重连。",14,DIM,false);
+        info.setPadding(0,dp(32),0,dp(12));
+        if(b==null)read(getIntent());
+        else{ArrayList<Uri> saved=b.getParcelableArrayList("items",Uri.class);if(saved!=null)inputs.addAll(saved);}
+        if(!permitted())requestPermissions(PERMS,2);
+    }
+    @Override public void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);b.putParcelableArrayList("items",inputs);}
+    @Override protected void onNewIntent(Intent i){super.onNewIntent(i);if(i.getClipData()!=null)read(i);}
+    void read(Intent i){
+        inputs.clear();
+        if(i.getClipData()!=null)for(int j=0;j<i.getClipData().getItemCount();j++){
+            Uri uri=i.getClipData().getItemAt(j).getUri();
+            if(uri!=null && "content".equals(uri.getScheme()))inputs.add(uri);
+        }
+        if(inputs.isEmpty()&&i.getData()!=null&&"content".equals(i.getData().getScheme()))inputs.add(i.getData());
+        if(inputs.isEmpty()&&Intent.ACTION_SEND.equals(i.getAction())){
+            Uri uri=i.getParcelableExtra(Intent.EXTRA_STREAM,Uri.class);if(uri!=null)inputs.add(uri);
+        }
+        if(inputs.isEmpty()&&Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())){
+            ArrayList<Uri> items=i.getParcelableArrayListExtra(Intent.EXTRA_STREAM,Uri.class);if(items!=null)inputs.addAll(items);
+        }
+        last="";
+    }
+    void pick(){
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true); startActivityForResult(i,1);
+    }
+    protected void onActivityResult(int req,int res,Intent i){if(req==1&&res==RESULT_OK&&i!=null)read(i);}
+    void addTile(){
+        getSystemService(StatusBarManager.class).requestAddTileService(new ComponentName(this,DropTile.class),
+            "隔空投送",Icon.createWithResource(this,R.drawable.drop),getMainExecutor(),
+            result->Toast.makeText(this,result==2?"磁贴已添加":"可在控制中心编辑磁贴",Toast.LENGTH_SHORT).show());
+    }
+    void render(){
+        boolean active=Transfer.active;
+        title.setText(!active&&!inputs.isEmpty()?"已选择 "+inputs.size()+" 项":Transfer.summary());
+        sub.setText(!active&&!inputs.isEmpty()?"先寻找设备，点选接收方后才会发送。":Transfer.detail);
+        bar.setVisibility(Transfer.busy?View.VISIBLE:View.GONE);bar.setIndeterminate(Transfer.total==0);bar.setProgress(Transfer.percent());
+        String key=active+"|"+Transfer.choosing+"|"+Transfer.peers.size()+"|"+Transfer.ticket+"|"+inputs.size()+"|"+permitted()+"|"+Transfer.busy+"|"+Transfer.cancelled;
+        if(last.equals(key))return;last=key;actions.removeAllViews();
+        if(active){
+            String ticket=Transfer.ticket;
+            if(!ticket.isEmpty()){
+                button("接受",true,()->Transfer.command(this,"yes:"+ticket));
+                button("拒绝",false,()->Transfer.command(this,"no:"+ticket));
+            }
+            if(Transfer.choosing)for(Map.Entry<String,String> entry:new TreeMap<>(Transfer.peers).entrySet()){
+                String mac=entry.getKey();
+                button(Files.safe(entry.getValue())+"    ·    "+mac.substring(12),true,()->Transfer.command(this,"pick:"+mac));
+            }
+            if(!Transfer.cancelled)button(Transfer.busy?"取消传输":Transfer.receiving?"关闭接收":"取消发送",false,()->Transfer.command(this,"cancel"));
+        }else if(!permitted()){
+            button("允许蓝牙和通知",true,()->requestPermissions(PERMS,2));
+        }else if(!inputs.isEmpty()){
+            button("查找附近设备",true,()->{Transfer.share(this,new ArrayList<>(inputs));inputs.clear();});
+            button("重新选择文件",false,this::pick);
+            button("取消",false,()->inputs.clear());
+        }else{
+            button("所有人可见 10 分钟",true,()->Transfer.command(this,"receive"));
+            button("选择文件发送",false,this::pick);
+            button("添加到控制中心",false,this::addTile);
+        }
+    }
+    final Runnable poll=new Runnable(){public void run(){render();h.postDelayed(this,350);}};
+    protected void onResume(){super.onResume();last="";poll.run();}
+    protected void onPause(){h.removeCallbacks(poll);super.onPause();}
+}

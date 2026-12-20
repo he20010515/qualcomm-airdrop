@@ -12,6 +12,8 @@ STOCK=$D/$M-stock.ko
 CUSTOM=$D/$M-awdl.ko
 PANIC=/proc/sys/kernel/panic_on_oops
 MAC=02:17:f2:60:00:03
+NAME=${AWDL_NAME:-"OnePlus Ace 5"}
+OFFLINE=$D/mobile.offline
 fail() { echo "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] && [ "$(getprop ro.product.model)" = PKG110 ] &&
     [ "$(uname -r)" = 6.1.75-android14-OP-WILD ] || fail "需要 PKG110、匹配的内核和 root"
@@ -29,7 +31,10 @@ wifi_wait() {
 }
 vendor() { timeout 5 ./nlvendor "$(cat /sys/class/net/wlan0/ifindex)" "$@"; }
 check_sta() {
-    link=$(iw dev wlan0 link)
+    link=$(iw dev wlan0 link) || return 1
+    if [ -f "$OFFLINE" ]; then
+        echo "$link" | grep -q "Not connected" && return 0
+    fi
     if echo "$link" | grep -q "freq: 2"; then return 1; fi
     echo "$link" | grep -q 'freq: 5[0-9][0-9][0-9]' || return 1
     if cmd wifi status | grep -q 'MloLink{2.4GHz[^}]*state: MLO_LINK_STATE_ACTIVE'; then return 1; fi
@@ -60,6 +65,10 @@ restore() {
         rm -f panic.saved
     fi
     svc wifi enable
+    if [ -f "$OFFLINE" ]; then
+        rm -f "$OFFLINE"
+        return 0
+    fi
     wifi_wait || fail "已恢复原厂模块，Wi-Fi 尚未连上"
     iw dev wlan0 link
 }
@@ -78,7 +87,15 @@ case "${1:-}" in
     [ ! -e "$P/awdl_enable" ] || fail "已有实验驱动，请先 restore"
     [ ! -e /sys/class/net/awdl0 ] || fail "awdl0 已存在"
     if grep -q " $HOOK " /proc/1/mountinfo; then fail "重载脚本已有挂载，请先检查"; fi
-    wifi_wait || fail "请先连上有 5 GHz 的 Wi-Fi"
+    if ip -6 rule | grep -qE "^(100|101):" || ip -6 route show table 250 2>/dev/null | grep -q .; then
+        fail "IPv6 策略表已占用"
+    fi
+    rm -f "$OFFLINE"
+    if [ "${AWDL_MOBILE:-}" = 1 ] && iw dev wlan0 link | grep -q "Not connected"; then
+        touch "$OFFLINE"
+    else
+        wifi_wait || fail "请先连上有 5 GHz 的 Wi-Fi"
+    fi
     printf '%s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$(cat "$PANIC")" > panic.saved
     printf '#!/system/bin/sh\nexit 0\n' >noop_reload.sh
     chmod 755 noop_reload.sh
@@ -93,16 +110,23 @@ case "${1:-}" in
     echo 2437 > "$P/awdl_freq"
     echo "$MAC" > "$P/awdl_mac"
     svc wifi enable
-    wifi_wait
-    vendor 74 89:1 88:1
-    vendor 105 43:1:4
-    svc wifi disable
-    sleep 2
-    svc wifi enable
-    wifi_wait
-    sleep 3
-    vendor 105 43:0:4
-    sleep 2
+    if [ -f "$OFFLINE" ]; then
+        sleep 5
+        vendor 74 89:1 88:1
+        vendor 105 43:0:4
+        sleep 2
+    else
+        wifi_wait
+        vendor 74 89:1 88:1
+        vendor 105 43:1:4
+        svc wifi disable
+        sleep 2
+        svc wifi enable
+        wifi_wait
+        sleep 3
+        vendor 105 43:0:4
+        sleep 2
+    fi
     check_sta || fail "STA 未稳定在 5 GHz"
     echo 1 > "$P/awdl_enable"
     sleep 1
@@ -110,7 +134,7 @@ case "${1:-}" in
     sleep 2
     grep -q 'up=1 .*freq=2437 .*rx_flt=1/1(1)' "$P/awdl_status"
     nohup setsid "$D/owly" standalone --monitor awdlmon0 --tap awdl0 --channel 2437 \
-        --mac "$MAC" --name 'OnePlus Ace 5' </dev/null >sta.log 2>&1 &
+        --mac "$MAC" --name "$NAME" </dev/null >sta.log 2>&1 &
     echo $! >sta.pid
     sleep 2
     ip -6 addr show awdl0 | grep -q 'fe80::17:f2ff:fe60:3/'
@@ -126,7 +150,7 @@ case "${1:-}" in
     mkdir -p recv
     rm -f ask.fifo
     mkfifo ask.fifo
-    nohup setsid "$D/owly" receive --iface awdl0 --name 'OnePlus Ace 5' --dir recv \
+    nohup setsid "$D/owly" receive --iface awdl0 --name "$NAME" --dir recv \
         --reannounce 1 <>ask.fifo >rx.log 2>&1 &
     echo $! >rx.pid
     sleep 1
@@ -144,7 +168,11 @@ case "${1:-}" in
     [ -f "$3" ] || fail "请指定文件"
     trap 'am force-stop home.ace.blewake' EXIT
     wake
-    ./owly send --iface awdl0 --no-ble --mac "$2" --seconds 35 --name 'OnePlus Ace 5' -- "$3"
+    ./owly send --iface awdl0 --no-ble --mac "$2" --seconds 35 --name "$NAME" -- "$3"
+    ;;
+  health)
+    check_sta && grep -q 'up=1 .*freq=2437 .*rx_flt=1/1(1)' "$P/awdl_status" &&
+        [ -d /sys/class/net/awdl0 ] && ours
     ;;
   status) iw dev wlan0 link; cat "$P/awdl_status"; cat peers.txt ;;
   restore) stock_check; restore ;;

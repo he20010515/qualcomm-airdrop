@@ -109,7 +109,7 @@ index 4d44c73..1aeb7d2 100644
              }
          }
 diff --git a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
-index e0a80be..cfec681 100644
+index e0a80be..e639cb4 100644
 --- a/crates/owly-airdrop/src/driver/receiver.rs
 +++ b/crates/owly-airdrop/src/driver/receiver.rs
 @@ -27,9 +27,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,6 +128,36 @@ index e0a80be..cfec681 100644
  
  #[derive(Debug, Clone)]
  pub struct Options {
+@@ -293,6 +296,9 @@ impl Task {
+         let mut idle = Instant::now() + idle_timeout;
+         let mut answer: Option<oneshot::Receiver<Answer>> = None;
+         let mut staging: Option<Staging> = None;
++        let mobile = std::env::var_os("OWLY_MOBILE").is_some();
++        let mut received = 0u64;
++        let mut last_progress = Instant::now();
+         let mut id = 0;
+         let mut eof = false;
+         // Upload bytes in the current rate window, and when it ends.
+@@ -358,6 +364,7 @@ impl Task {
+                     }
+                     Event::UploadStarted => match Staging::new(&self.options.destination).await {
+                         Ok(s) => {
++                            received = 0;
+                             staging = Some(s);
+                             window = (0, Instant::now() + RATE_WINDOW);
+                         }
+@@ -374,6 +381,11 @@ impl Task {
+                         }
+                     }
+                     Event::Data(data) => {
++                        received += data.len() as u64;
++                        if mobile && last_progress.elapsed() >= Duration::from_millis(250) {
++                            println!("@ace {{\"event\":\"progress\",\"id\":{id},\"bytes\":{received}}}");
++                            last_progress = Instant::now();
++                        }
+                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+                             return self.fail(&mut tls, id, e).await;
+                         }
 diff --git a/crates/owly-airdrop/src/driver/sender.rs b/crates/owly-airdrop/src/driver/sender.rs
 index 17c610c..7d8ec46 100644
 --- a/crates/owly-airdrop/src/driver/sender.rs
@@ -337,10 +367,25 @@ index 48050e2..fdb7f76 100644
                  let packets: Vec<&[u8]> = batch.iter().map(|q| q.packet.data.as_slice()).collect();
                  self.stats.tx_amsdu += 1;
 diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
-index e36ee90..9a1fc1f 100644
+index e36ee90..037c419 100644
 --- a/crates/owly-cli/src/airdrop.rs
 +++ b/crates/owly-cli/src/airdrop.rs
-@@ -32,13 +32,17 @@ use tokio::io::AsyncBufReadExt;
+@@ -9,6 +9,14 @@
+ //! API says.
+ 
+ use std::collections::BTreeSet;
++use serde_json::json;
++
++fn daily() -> bool {
++    std::env::var_os("OWLY_MOBILE").is_some()
++}
++fn report(value: serde_json::Value) {
++    println!("@ace {value}");
++}
+ use std::io;
+ use std::net::{Ipv6Addr, SocketAddrV6};
+ use std::path::PathBuf;
+@@ -32,13 +40,17 @@ use tokio::io::AsyncBufReadExt;
  use crate::bluez::{BluezAdvertiser, Registration};
  
  /// Apple's receivers listen here (MDNS-1), and an AWDL peer with no mDNS
@@ -360,7 +405,7 @@ index e36ee90..9a1fc1f 100644
  
  /// Where and as whom: the flags every AirDrop command takes.
  #[derive(clap::Args)]
-@@ -67,6 +71,9 @@ pub struct ReceiveArgs {
+@@ -67,6 +79,9 @@ pub struct ReceiveArgs {
      /// Don't announce over mDNS, for when another responder does.
      #[arg(long)]
      no_mdns: bool,
@@ -370,7 +415,7 @@ index e36ee90..9a1fc1f 100644
      /// The TXT flags to announce (MDNS-4), decimal or 0x-prefixed hex,
      /// to compare what Apple senders do with each (MDNS-5).
      #[arg(long, default_value = "0x089", value_parser = parse_flags)]
-@@ -127,10 +134,15 @@ impl On {
+@@ -127,10 +142,15 @@ impl On {
  pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, String> {
      let (iface, name) = args.on.resolve().map_err(|e| e.to_string())?;
      let announce = match Lease::find(bus, &iface.name).await {
@@ -389,7 +434,22 @@ index e36ee90..9a1fc1f 100644
          }
      };
      run_receiver(&iface, name, burst(announce), args)
-@@ -215,9 +227,8 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+@@ -154,7 +174,13 @@ pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, Str
+         let seen = std::cell::RefCell::new(std::collections::HashSet::new());
+         let show = |r: &Listed| {
+             if seen.borrow_mut().insert(r.addr) {
+-                println!("{:<14} {:?} ({})", r.instance, r.name, r.addr);
++                if daily() {
++                    if let Some(mac) = MacAddr::from_link_local(*r.addr.ip()) {
++                        report(json!({"event":"peer","name":r.name,"mac":mac.to_string()}));
++                    }
++                } else {
++                    println!("{:<14} {:?} ({})", r.instance, r.name, r.addr);
++                }
+             }
+         };
+         let by_peers = async {
+@@ -215,9 +241,8 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
      let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
      let target = match mac {
          Some(mac) => {
@@ -401,7 +461,24 @@ index e36ee90..9a1fc1f 100644
                  .await?
                  .ok_or_else(|| io::Error::other("the receiver at that address doesn't list us"))?;
              Listed {
-@@ -302,17 +313,47 @@ impl Interface {
+@@ -247,11 +272,16 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+             .await?
+         }
+     };
++    if daily() && std::env::var("OWLY_PEER").ok().as_ref() != Some(&target.name) {
++        return Err(io::Error::other("接收设备名称发生变化，请重新选择"));
++    }
+     eprintln!("sending to {:?} at {}", target.name, target.addr);
+     let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
+     let printer = tokio::spawn(async move {
+         while let Some(event) = updates.recv().await {
+             match event {
++                Event::Accepted if daily() => report(json!({"event":"accepted"})),
++                Event::Progress(p) if daily() => report(json!({"event":"progress","bytes":p.sent,"total":p.total})),
+                 Event::Accepted => eprintln!("accepted"),
+                 Event::Progress(p) => eprint!("\r{} / {} bytes", p.sent, p.total),
+             }
+@@ -302,17 +332,47 @@ impl Interface {
      }
  }
  
@@ -453,7 +530,7 @@ index e36ee90..9a1fc1f 100644
          let conn = api::connect(bus)
              .await
              .map_err(|e| format!("owlyd can't be reached ({e})"))?;
-@@ -327,16 +368,25 @@ impl Lease {
+@@ -327,16 +387,25 @@ impl Lease {
                  link.interface
              ));
          }
@@ -485,7 +562,19 @@ index e36ee90..9a1fc1f 100644
      }
  }
  
-@@ -408,32 +458,49 @@ async fn advertise(skip: bool) -> Option<Registration> {
+@@ -365,6 +434,11 @@ fn parse_flags(text: &str) -> Result<u32, String> {
+ }
+ 
+ fn random_service_id() -> io::Result<String> {
++    // Reopening the panel should refresh the same Finder entry for a short time.
++    if daily() && let Ok(id) = std::env::var("OWLY_INSTANCE")
++        && id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
++        return Ok(id);
++    }
+     let mut bytes = [0; 6];
+     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+     Ok(mdns::service_id(bytes))
+@@ -408,32 +482,49 @@ async fn advertise(skip: bool) -> Option<Registration> {
  /// iPhone opens its port only once our BLE advert has woken it: in legacy's
  /// run that worked, 14.8 s after the advert started. Until then it refuses
  /// the connection, or doesn't answer at all.
@@ -518,10 +607,7 @@ index e36ee90..9a1fc1f 100644
 +                .min(Duration::from_secs(3));
 +            if rem.is_zero() {
 +                break;
-             }
--            Ok(Err(e)) => return Err(e),
--            Err(_) => {
--                return Err(io::Error::new(
++            }
 +            match tokio::time::timeout(rem, sender.discover(addr)).await {
 +                Ok(Ok(Some(r))) => return Ok(Some((addr, r))),
 +                Ok(Ok(None)) => return Ok(None),
@@ -530,7 +616,10 @@ index e36ee90..9a1fc1f 100644
 +                    io::ErrorKind::TimedOut,
 +                    format!("/Discover {addr} timed out after {rem:?}"),
 +                )),
-+            }
+             }
+-            Ok(Err(e)) => return Err(e),
+-            Err(_) => {
+-                return Err(io::Error::new(
 +        }
 +        if tokio::time::Instant::now() >= deadline {
 +            return Err(last_err.unwrap_or_else(|| {
@@ -551,7 +640,7 @@ index e36ee90..9a1fc1f 100644
      }
  }
  
-@@ -537,26 +604,40 @@ async fn discover_peers(
+@@ -537,26 +628,40 @@ async fn discover_peers(
              if tried.insert(mac) {
                  eprintln!("trying AWDL peer {mac}");
              }
@@ -612,7 +701,7 @@ index e36ee90..9a1fc1f 100644
              }
          }
          tokio::time::sleep(Duration::from_millis(500)).await;
-@@ -648,6 +729,7 @@ async fn run_receiver(
+@@ -648,6 +753,7 @@ async fn run_receiver(
          port,
          accept,
          no_mdns,
@@ -620,7 +709,16 @@ index e36ee90..9a1fc1f 100644
          flags,
          ..
      } = args;
-@@ -681,6 +763,19 @@ async fn run_receiver(
+@@ -664,7 +770,7 @@ async fn run_receiver(
+     tokio::spawn(receiver.run());
+ 
+     let service_id = random_service_id()?;
+-    let _registration = if no_mdns {
++    let mut _registration = if no_mdns {
+         None
+     } else {
+         let service = Service {
+@@ -681,11 +787,135 @@ async fn run_receiver(
                  .await?,
          )
      };
@@ -640,6 +738,122 @@ index e36ee90..9a1fc1f 100644
      eprintln!(
          "receiving as {name:?} ({service_id}) on [{}]:{port}, flags {flags:#x}",
          iface.addr
+     );
+ 
++    if daily() {
++        // Stop advertising independently of Android. A transfer already
++        // approved may finish, but new offers are never admitted afterwards.
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
++        // /proc/uptime counts suspend time too.
++        let uptime = || std::fs::read_to_string("/proc/uptime").ok()?
++            .split_whitespace().next()?.parse::<f64>().ok();
++        let end_boot = uptime().map(|t| t + 600.0);
++        let mut visible = true;
++        let mut last_wake = None::<tokio::time::Instant>;
++        let mut active: Option<u64> = None;
++        let mut pending: Option<(owly_airdrop::driver::receiver::Request, tokio::time::Instant)> = None;
++        // Tokio stdin can block runtime shutdown on a frozen Android client.
++        let (push, mut input) = tokio::sync::mpsc::channel::<String>(4);
++        std::thread::spawn(move || {
++            use std::io::BufRead;
++            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
++                if push.blocking_send(line).is_err() { break; }
++            }
++        });
++        report(json!({"event":"ready"}));
++        loop {
++            if visible && end_boot.zip(uptime()).is_some_and(|(end,now)| now >= end) {
++                visible = false;
++                pending.take();
++                _registration.take();
++                report(json!({"event":"hidden"}));
++            }
++            if !visible && active.is_none() {
++                tokio::time::sleep(Duration::from_millis(350)).await;
++                return Ok(ExitCode::SUCCESS);
++            }
++            let expires = pending.as_ref().map(|(_,at)| *at).unwrap_or(deadline);
++            tokio::select! {
++                biased;
++                _ = tokio::time::sleep(Duration::from_secs(2)), if visible => continue,
++                _ = tokio::time::sleep_until(deadline), if visible => {
++                    visible = false;
++                    pending.take();
++                    _registration.take();
++                    report(json!({"event":"hidden"}));
++                }
++                _ = tokio::time::sleep_until(expires), if pending.is_some() => {
++                    pending.take();
++                    report(json!({"event":"withdrawn"}));
++                }
++                line = input.recv() => {
++                    let Some(line) = line else { return Ok(ExitCode::SUCCESS) };
++                    if line == "hide" {
++                        visible = false;
++                        pending.take();
++                        _registration.take();
++                        report(json!({"event":"hidden"}));
++                        continue;
++                    }
++                    if let Some((req,_)) = pending.as_ref() {
++                        if line == format!("y {}", req.id) && visible {
++                            let (req,_) = pending.take().unwrap();
++                            active = Some(req.id);
++                            req.accept();
++                            report(json!({"event":"accepted"}));
++                        } else if line == format!("n {}",req.id) {
++                            pending.take();
++                            report(json!({"event":"withdrawn"}));
++                        }
++                    }
++                }
++                event = events.recv() => match event {
++                    None => return Ok(ExitCode::FAILURE),
++                    Some(ReceiverEvent::Request(req)) if visible && active.is_none() && pending.is_none() => {
++                        if let Offer::Files(files) = &req.ask.offer {
++                            let total = files.iter().map(|f| f.size.unwrap_or_default()).fold(0u64, u64::saturating_add);
++                            // ColorOS freezes even a connected-device service while asleep.
++                            // Wake the display only on a real offer, never dismiss keyguard.
++                            if last_wake.is_none_or(|at| at.elapsed() > Duration::from_secs(20)) {
++                                last_wake = Some(tokio::time::Instant::now());
++                                tokio::spawn(async {
++                                    let _ = tokio::process::Command::new("/system/bin/input")
++                                        .args(["keyevent","KEYCODE_WAKEUP"])
++                                        .stdin(std::process::Stdio::null())
++                                        .status().await;
++                                });
++                            }
++                            report(json!({"event":"ask","id":req.id,"name":req.ask.sender_computer_name,
++                                "count":files.len(),"file":files.first().map(|f| &f.name),"total":total}));
++                            pending = Some((req,tokio::time::Instant::now()+Duration::from_secs(14)));
++                        } else { req.decline(); }
++                    }
++                    Some(ReceiverEvent::Request(req)) => req.decline(),
++                    Some(ReceiverEvent::Withdrawn{id}) if pending.as_ref().is_some_and(|p|p.0.id==id) => {
++                        pending.take();
++                        report(json!({"event":"withdrawn"}));
++                    }
++                    Some(ReceiverEvent::Received{id,paths}) if active==Some(id) => {
++                        active = None;
++                        report(json!({"event":"received","paths":paths}));
++                    }
++                    Some(ReceiverEvent::Failed{id,reason}) if active==Some(id) => {
++                        active = None;
++                        report(json!({"event":"failed","reason":reason}));
++                    }
++                    Some(ReceiverEvent::Urls{id,..}) if active==Some(id) => {
++                        active = None;
++                        report(json!({"event":"failed","reason":"不支持链接"}));
++                    }
++                    _ => {}
++                }
++            }
++        }
++    }
++
+     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+     loop {
+         let event = tokio::select! {
 diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
 index d2bcdd3..3a5b2d9 100644
 --- a/crates/owly-cli/src/main.rs
