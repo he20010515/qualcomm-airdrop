@@ -1,0 +1,199 @@
+diff --git a/dp/wifi3.0/dp_main.c b/dp/wifi3.0/dp_main.c
+index 3544a45..0a1bfd9 100644
+--- a/dp/wifi3.0/dp_main.c
++++ b/dp/wifi3.0/dp_main.c
+@@ -8391,6 +8391,15 @@ static QDF_STATUS dp_set_pdev_param(struct cdp_soc_t *cdp_soc, uint8_t pdev_id,
+ 		pdev->ch_band_lmac_id_mapping[REG_BAND_6G] = DP_MAC0_LMAC_ID;
+ 		break;
+ 	case TARGET_TYPE_KIWI:
++		/*
++		 * kiwi_v2: use the second LMAC for 5/6 GHz monitor traffic so
++		 * DBS monitor on 5 GHz does not share the LMAC with a 2.4 GHz
++		 * STA (and vice versa).
++		 */
++		pdev->ch_band_lmac_id_mapping[REG_BAND_2G] = DP_MAC0_LMAC_ID;
++		pdev->ch_band_lmac_id_mapping[REG_BAND_5G] = DP_MAC1_LMAC_ID;
++		pdev->ch_band_lmac_id_mapping[REG_BAND_6G] = DP_MAC1_LMAC_ID;
++		break;
+ 	case TARGET_TYPE_MANGO:
+ 	case TARGET_TYPE_PEACH:
+ 		pdev->ch_band_lmac_id_mapping[REG_BAND_2G] = DP_MAC0_LMAC_ID;
+@@ -13728,6 +13737,21 @@ dp_soc_attach(struct cdp_ctrl_objmgr_psoc *ctrl_psoc,
+ 	dp_soc_init_tx_ilp(soc);
+ 	hal_rx_get_tlv_size(soc->hal_soc, &soc->rx_pkt_tlv_size,
+ 			    &soc->rx_mon_pkt_tlv_size);
++#ifdef NO_RX_PKT_HDR_TLV
++	/*
++	 * 92C defines struct rx_mon_pkt_tlvs with pkt_hdr_tlv even when
++	 * NO_RX_PKT_HDR_TLV strips it from data TLVs.  With pkt_hdr TLV
++	 * disabled the monitor layout has no pkt_hdr TLV either; align
++	 * the monitor TLV size so monitor/STA coexist on the shared
++	 * RXDMA_BUF ring (as on newer targets).
++	 */
++	if (hal_get_target_type(soc->hal_soc) == TARGET_TYPE_KIWI &&
++	    soc->rx_pkt_tlv_size != soc->rx_mon_pkt_tlv_size) {
++		dp_info("align rx_mon_pkt_tlv_size %u -> %u (NO_RX_PKT_HDR_TLV)",
++			soc->rx_mon_pkt_tlv_size, soc->rx_pkt_tlv_size);
++		soc->rx_mon_pkt_tlv_size = soc->rx_pkt_tlv_size;
++	}
++#endif
+ 	soc->idle_link_bm_id = hal_get_idle_link_bm_id(soc->hal_soc,
+ 						       params->mlo_chip_id);
+ 	soc->features.dmac_cmn_src_rxbuf_ring_enabled =
+diff --git a/dp/wifi3.0/monitor/1.0/dp_rx_mon_dest_1.0.c b/dp/wifi3.0/monitor/1.0/dp_rx_mon_dest_1.0.c
+index 6e8ded4..8d9b3cf 100644
+--- a/dp/wifi3.0/monitor/1.0/dp_rx_mon_dest_1.0.c
++++ b/dp/wifi3.0/monitor/1.0/dp_rx_mon_dest_1.0.c
+@@ -1838,6 +1838,14 @@ dp_rx_mon_restitch_mpdu_from_msdus(struct dp_soc *soc,
+ 	 * on the decap type and the corresponding number of raw bytes to copy
+ 	 * status header
+ 	 */
++#ifdef NO_RX_PKT_HDR_TLV
++	/* On Peach (NO_RX_PKT_HDR_TLV), non-raw Ethernet-decapped MSDUs have
++	 * no 802.11 header TLV in the descriptor; skip silently without
++	 * spamming hal_rx_desc_get_80211_hdr_be errors in softirq.
++	 */
++	DP_STATS_INC(dp_pdev, dropped.mon_rx_drop, 1);
++	goto mpdu_stitch_fail;
++#endif
+ 	rx_desc = qdf_nbuf_data(head_msdu);
+ 
+ 	hdr_desc = hal_rx_desc_get_80211_hdr(soc->hal_soc, rx_desc);
+diff --git a/dp/wifi3.0/monitor/dp_mon_filter.c b/dp/wifi3.0/monitor/dp_mon_filter.c
+index 85d17bf..e6079cd 100644
+--- a/dp/wifi3.0/monitor/dp_mon_filter.c
++++ b/dp/wifi3.0/monitor/dp_mon_filter.c
+@@ -322,16 +322,77 @@ dp_update_num_mac_rings(struct dp_soc *soc, int *mon_mac_rings)
+ 	}
+ }
+ 
++extern bool hdd_awdl_mon_coexist_owned(void);
++extern bool hdd_awdl_mon_regular_rx(void);
++extern bool hdd_awdl_mon_mo_data_rx(void);
++
++static QDF_STATUS
++dp_mon_awdl_preserve_sta_offsets(struct dp_soc *soc,
++				 struct htt_rx_ring_tlv_filter *filter)
++{
++	if (!soc->rx_pkt_tlv_size ||
++	    soc->rx_pkt_tlv_size != soc->rx_mon_pkt_tlv_size)
++		return QDF_STATUS_E_FAILURE;
++	filter->offset_valid = true;
++	filter->rx_packet_offset = soc->rx_pkt_tlv_size;
++	filter->rx_header_offset = 0;
++	filter->rx_mpdu_end_offset = 0;
++	filter->rx_msdu_start_offset = 0;
++	filter->rx_attn_offset = 0;
++	filter->rx_mpdu_start_offset = hal_rx_mpdu_start_offset_get(soc->hal_soc);
++	filter->rx_msdu_end_offset = hal_rx_msdu_end_offset_get(soc->hal_soc);
++	filter->header_per_msdu = 0;
++	return QDF_STATUS_SUCCESS;
++}
++
++static QDF_STATUS
++dp_mon_awdl_native_sta_filter(struct dp_soc *soc,
++			      struct htt_rx_ring_tlv_filter *filter)
++{
++	QDF_STATUS status;
++
++	/* Preserve wlan0 STA HOST_BUF RXDMA layout while enabling AWDL
++	 * Action (PSF/MIF/ADDBA) and AWDL QoS Data delivery to awdlmon0.
++	 */
++	qdf_mem_zero(filter, sizeof(*filter));
++	filter->mpdu_start = 1;
++	filter->msdu_end = 1;
++	filter->packet = 1;
++	filter->enable_fp = 1;
++	filter->fp_ctrl_filter = FILTER_CTRL_BA_REQ;
++	filter->fp_data_filter = FILTER_DATA_UCAST | FILTER_DATA_DATA;
++	if (hal_rx_en_mcast_fp_data_filter(soc->hal_soc))
++		filter->fp_data_filter |= FILTER_DATA_MCAST;
++
++	filter->fp_mgmt_filter = FILTER_MGMT_ACTION | FILTER_MGMT_ACT_NO_ACK;
++	filter->enable_mo = 1;
++	filter->mo_mgmt_filter = FILTER_MGMT_ACTION | FILTER_MGMT_ACT_NO_ACK;
++	if (hdd_awdl_mon_mo_data_rx())
++		filter->mo_data_filter = FILTER_DATA_UCAST | FILTER_DATA_MCAST |
++					 FILTER_DATA_DATA;
++
++	status = dp_mon_awdl_preserve_sta_offsets(soc, filter);
++	if (QDF_IS_STATUS_ERROR(status))
++		return status;
++#ifndef NO_RX_PKT_HDR_TLV
++	filter->packet_header = 1;
++	filter->rx_header_offset = hal_rx_pkt_tlv_offset_get(soc->hal_soc);
++#endif
++	/* 5.2.1.92C: CONFIG_WORD_BASED_TLV is disabled; no wmask cfg needed. */
++	return QDF_STATUS_SUCCESS;
++}
++
+ QDF_STATUS
+ dp_mon_ht2_rx_ring_cfg(struct dp_soc *soc,
+ 		       struct dp_pdev *pdev,
+ 		       enum dp_mon_filter_srng_type srng_type,
+ 		       struct htt_rx_ring_tlv_filter *tlv_filter)
+ {
+-	int mac_id;
++	int mac_id, awdl_lmac = -1;
+ 	int max_mac_rings = wlan_cfg_get_num_mac_rings(pdev->wlan_cfg_ctx);
+ 	QDF_STATUS status = QDF_STATUS_SUCCESS;
+ 	uint32_t target_type = hal_get_target_type(soc->hal_soc);
++	struct htt_rx_ring_tlv_filter awdl_tlv;
+ 
+ 	if (srng_type == DP_MON_FILTER_SRNG_TYPE_RXDMA_BUF &&
+ 	    dp_mon_skip_filter_config(soc)) {
+@@ -345,6 +406,29 @@ dp_mon_ht2_rx_ring_cfg(struct dp_soc *soc,
+ 	if (srng_type == DP_MON_FILTER_SRNG_TYPE_RXDMA_MONITOR_STATUS)
+ 		dp_update_num_mac_rings(soc, &max_mac_rings);
+ 
++	if (hdd_awdl_mon_coexist_owned() &&
++	    (tlv_filter->enable_fp || tlv_filter->enable_mo || tlv_filter->enable_md)) {
++		struct dp_vdev *vdev = dp_monitor_get_monitor_vdev_from_pdev(pdev);
++
++		if ((soc->mon_flags & QDF_MONITOR_FLAG_OTHER_BSS) && vdev) {
++			awdl_lmac = READ_ONCE(vdev->lmac_id);
++			if (srng_type == DP_MON_FILTER_SRNG_TYPE_RXDMA_BUF &&
++			    !soc->wlan_cfg_ctx->rxdma1_enable &&
++			    (target_type == TARGET_TYPE_KIWI ||
++			     target_type == TARGET_TYPE_PEACH)) {
++				awdl_tlv = *tlv_filter;
++				if (hdd_awdl_mon_regular_rx())
++					status = dp_mon_awdl_native_sta_filter(soc, &awdl_tlv);
++				else
++					status = dp_mon_awdl_preserve_sta_offsets(soc, &awdl_tlv);
++				if (QDF_IS_STATUS_ERROR(status))
++					return status;
++				tlv_filter = &awdl_tlv;
++			}
++			max_mac_rings = wlan_cfg_get_num_mac_rings(pdev->wlan_cfg_ctx);
++		}
++	}
++
+ 	dp_mon_filter_info("%pK: srng type %d Max_mac_rings %d ",
+ 			   soc, srng_type, max_mac_rings);
+ 
+@@ -359,6 +443,9 @@ dp_mon_ht2_rx_ring_cfg(struct dp_soc *soc,
+ 		int hal_ring_type, ring_buf_size;
+ 		hal_ring_handle_t hal_ring_hdl;
+ 
++		if (awdl_lmac >= 0 && lmac_id != awdl_lmac)
++			continue;
++
+ 		switch (srng_type) {
+ 		case DP_MON_FILTER_SRNG_TYPE_RXDMA_BUF:
+ 			if (target_type == TARGET_TYPE_QCN9160) {
+@@ -370,6 +457,14 @@ dp_mon_ht2_rx_ring_cfg(struct dp_soc *soc,
+ 					pdev->rx_mac_buf_ring[lmac_id].hal_srng;
+ 				ring_buf_size = RX_DATA_BUFFER_SIZE;
+ 			}
++			if (awdl_lmac >= 0 &&
++			    (target_type == TARGET_TYPE_KIWI ||
++			     target_type == TARGET_TYPE_PEACH) &&
++			    !soc->wlan_cfg_ctx->rxdma1_enable &&
++			    hdd_awdl_mon_regular_rx()) {
++				hal_ring_hdl = dp_get_rxdma_ring(pdev, lmac_id)->hal_srng;
++				ring_buf_size = wlan_cfg_rx_buffer_size(soc->wlan_cfg_ctx);
++			}
+ 			hal_ring_type = RXDMA_BUF;
+ 			break;
+ 

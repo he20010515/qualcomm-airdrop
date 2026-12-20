@@ -15,16 +15,14 @@
 | Device | SoC / Wi-Fi Chip | OS / Kernel | Status | Notes |
 |---|---|---|---|---|
 | **Motorola Razr 60 Ultra** (`leap_geuw`) | SM8750 / WCN7851 (`peach_v2`) | Android 15 (`6.6.46`) | ✅ Working | [Prebuilt v1.0.0 release](../../releases) |
-| **OnePlus Ace 5** (`PKG110`) | SM8650 / `kiwi_v2` (`qca_cld3_kiwi_v2`) | Android 15 (`6.1.75-android14-OP-WILD`) | 🚧 Porting in progress | See [OnePlus Ace 5 port](#oneplus-ace-5-kiwi_v2-port-in-progress) |
+| **OnePlus Ace 5** (`PKG110`) | SM8650 / `kiwi_v2` (`qca_cld3_kiwi_v2`) | Android 15 (`6.1.75-android14-OP-WILD`) | 双向实测通过 | [Ace 5 专用补丁与使用步骤](ace5/README.md) |
 | *Your Qualcomm phone* | *WCN6855 / WCN7850 / WCN7851 (`qcacld-3.0`)* | *Android 13–16* | 🧪 Untested | **Run Gate 0 below & PR your device!** |
 
-### OnePlus Ace 5 (`kiwi_v2`) port (in progress)
+### OnePlus Ace 5（`kiwi_v2`）
 
-Stock WLAN driver is `qca_cld3_kiwi_v2.ko` **5.2.1.92C** (`qcacld-3.0`). `iw list` exposes NAN (`wifi-aware0`), monitor mode and DBS (`#channels <= 2`).
+2026-12-20，PKG110 和 macOS 27.2.1 的 Finder 原生隔空投送完成双向传输。文本和 64 KiB 随机文件均通过 SHA-256 校验。手机以 5 GHz 单链路接入，AWDL 用 2.4 GHz 信道 6。加载和恢复会短暂断开 Wi-Fi。
 
-- **Matched open-source trees:** OnePlusOSS `android_kernel_modules_and_devicetree_oneplus_sm8650` branch `oneplus/sm8650_v_15.0.0_oneplus_ace5` @ `e07a3d54` (same driver version 5.2.1.92C) and `android_kernel_common_oneplus_sm8650` @ `8c797fd3` (Linux 6.1.75).
-- **Patch status:** `0002` (qca-wifi-host-cmn) applies cleanly; `0001` (qcacld-3.0) needs small adaptations for 5.2.1.92C. Two hunks adapted so far (`target_if_p2p.c` include/callback, `wlan_hdd_main.c` monitor-channel notification); `wma_set_and_update_mac_id` does not exist in this older driver and is skipped.
-- **Status:** build/RAM-only testing pending; not yet verified on hardware.
+**Ace 5 请直接看 [中文实测、构建和恢复说明](ace5/README.md)**。下文的 Peach 模块和 Magisk 安装流程适用于原机型。Ace 5 使用独立补丁和 RAM 加载脚本。
 
 ### 2-Minute Gate 0 Quickstart (Firmware Feasibility Check)
 
