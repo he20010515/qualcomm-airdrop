@@ -15,7 +15,16 @@
 | Device | SoC / Wi-Fi Chip | OS / Kernel | Status | Notes |
 |---|---|---|---|---|
 | **Motorola Razr 60 Ultra** (`leap_geuw`) | SM8750 / WCN7851 (`peach_v2`) | Android 15 (`6.6.46`) | ✅ Working | [Prebuilt v1.0.0 release](../../releases) |
+| **OnePlus Ace 5** (`PKG110`) | SM8650 / `kiwi_v2` (`qca_cld3_kiwi_v2`) | Android 15 (`6.1.75-android14-OP-WILD`) | 🚧 Porting in progress | See [OnePlus Ace 5 port](#oneplus-ace-5-kiwi_v2-port-in-progress) |
 | *Your Qualcomm phone* | *WCN6855 / WCN7850 / WCN7851 (`qcacld-3.0`)* | *Android 13–16* | 🧪 Untested | **Run Gate 0 below & PR your device!** |
+
+### OnePlus Ace 5 (`kiwi_v2`) port (in progress)
+
+Stock WLAN driver is `qca_cld3_kiwi_v2.ko` **5.2.1.92C** (`qcacld-3.0`). `iw list` exposes NAN (`wifi-aware0`), monitor mode and DBS (`#channels <= 2`).
+
+- **Matched open-source trees:** OnePlusOSS `android_kernel_modules_and_devicetree_oneplus_sm8650` branch `oneplus/sm8650_v_15.0.0_oneplus_ace5` @ `e07a3d54` (same driver version 5.2.1.92C) and `android_kernel_common_oneplus_sm8650` @ `8c797fd3` (Linux 6.1.75).
+- **Patch status:** `0002` (qca-wifi-host-cmn) applies cleanly; `0001` (qcacld-3.0) needs small adaptations for 5.2.1.92C. Two hunks adapted so far (`target_if_p2p.c` include/callback, `wlan_hdd_main.c` monitor-channel notification); `wma_set_and_update_mac_id` does not exist in this older driver and is skipped.
+- **Status:** build/RAM-only testing pending; not yet verified on hardware.
 
 ### 2-Minute Gate 0 Quickstart (Firmware Feasibility Check)
 
