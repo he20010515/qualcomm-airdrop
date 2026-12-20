@@ -223,6 +223,11 @@ swap(){
     rmmod "$M"
     insmod "$target"
     /system/bin/svc wifi enable
+    # The PKG110 recovery service schedules a delayed reload ~20 s
+    # after the initial WLAN restart. Keep the temporary guard through
+    # that one transition, then verify the actual link before arming.
+    echo "$previous" >"$PANIC"
+    if [ "$1" = prepare ]; then sleep 28; fi
     for n in $(seq 1 24); do
         sleep 1
         [ -e /sys/class/net/wlan0 ] || continue
