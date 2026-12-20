@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 
 public final class Transfer extends Service {
-    static volatile boolean active,cancelled,receiving,busy,choosing,maintenance;
+    static volatile boolean automatic,active,cancelled,receiving,busy,choosing,maintenance;
     static volatile String status="待命",detail="未向附近设备广播",ask="",ticket="";
     static volatile long until,done,total;
     static final Map<String,String> peers=new ConcurrentHashMap<>();
@@ -36,7 +36,7 @@ public final class Transfer extends Service {
     static String summary(){
         if(until>0 && !busy && ticket.isEmpty()) {
             long left=Math.max(0,(until-now()+999)/1000);
-            return String.format(Locale.ROOT,"所有人 · %02d:%02d",left/60,left%60);
+            return String.format(Locale.ROOT,(automatic?"自动可见":"所有人")+" · %02d:%02d",left/60,left%60);
         }
         return status;
     }
@@ -48,7 +48,7 @@ public final class Transfer extends Service {
     }
     static void command(Context c,String action){
         Intent i=new Intent(c,Transfer.class).setAction(action);
-        if("receive".equals(action))c.startForegroundService(i);else c.startService(i);
+        if("receive".equals(action)||"nearby".equals(action))c.startForegroundService(i);else c.startService(i);
     }
     static void share(Context c,ArrayList<Uri> u){
         Intent i=new Intent(c,Transfer.class).setAction("browse").putParcelableArrayListExtra("items",u);
@@ -141,8 +141,9 @@ public final class Transfer extends Service {
             return START_NOT_STICKY;
         }
         maintenance="prepare".equals(a)||"stock".equals(a);
-        if(!maintenance&&!"browse".equals(a)&&!"receive".equals(a)){stopSelf();return START_NOT_STICKY;}
-        active=true;receiving="receive".equals(a);cancelled=busy=choosing=hide=false;
+        automatic="nearby".equals(a)&&Standby.enabled(this);
+        if(!maintenance&&!automatic&&!"browse".equals(a)&&!"receive".equals(a)){stopSelf();return START_NOT_STICKY;}
+        active=true;receiving=automatic||"receive".equals(a);cancelled=busy=choosing=hide=false;
         choice="";peers.clear();until=total=done=0;
         status="准备隔空投送";detail="正在检查 Wi-Fi 与蓝牙";
         startForeground(FORE,current());
@@ -159,6 +160,7 @@ public final class Transfer extends Service {
         try{
             show(enable?"正在准备快速模式":"正在恢复原厂驱动","请稍候，Wi-Fi 可能短暂重连");
             Root.check();
+            if(!enable)Standby.disable(this);
             Root.run("sh radio.sh "+(enable?"prepare":"stock"));
             show(enable?"快速模式已就绪":"已恢复原厂驱动",enable?"开机自动准备，当前未广播":"开机准备已停用");
         }catch(Exception e){
@@ -183,12 +185,14 @@ public final class Transfer extends Service {
             }
             long budget=receiving?Files.requireSpace(this,0):0;
             show("正在准备无线连接","保留当前网络，正在启动直连接口");
+            String ap=automatic?Standby.home(this):"";
+            if(automatic&&!ap.matches("[0-9a-f]{64}"))throw new IOException("智能待命已关闭");
             started=true;
-            Root.run("sh radio.sh start "+android.os.Process.myPid());
+            Root.run("sh radio.sh start "+android.os.Process.myPid()+" "+ap);
             check();
             String opts=" --iface awdl0 --name "+Files.quote(NAME);
             if(receiving){
-                runJob("receive"+opts+" --dir inbox --reannounce 1","export OWLY_RECEIVE_MAX="+budget+"; ");
+                runJob("receive"+opts+" --dir inbox --reannounce 1","export OWLY_RECEIVE_MAX="+budget+" OWLY_VISIBLE_SECONDS="+(automatic?45:600)+"; ");
             }else{
                 show("正在发现附近设备","请让接收方开启隔空投送，允许所有人");
                 ble.start(this);choosing=true;
@@ -218,7 +222,7 @@ public final class Transfer extends Service {
             }
             String s=result,d=info;
             h.post(()->{
-                status=s;detail=d;active=false;peers.clear();h.removeCallbacks(tick);
+                Standby.pause(cancelled||!automatic);automatic=false;status=s;detail=d;active=false;peers.clear();h.removeCallbacks(tick);
                 if(lock.isHeld())lock.release();
                 stopForeground(STOP_FOREGROUND_REMOVE);refresh();stopSelf();
             });
@@ -259,7 +263,7 @@ public final class Transfer extends Service {
         String e=o.getString("event");lastEvent=now();
         switch(e){
         case "ready":
-            until=now()+600000;
+            until=now()+(automatic?45000:600000);
             show("接收已开启",NAME+" · 等待对方发送");break;
         case "peer":
             String m=o.getString("mac"),name=o.getString("name");

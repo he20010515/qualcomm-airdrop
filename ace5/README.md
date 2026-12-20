@@ -1,6 +1,6 @@
 # 一加 Ace 5 原生隔空投送
 
-**[日用版 v2.1](daily/README.md) 支持常驻快速模式与 MLO 在线切换**　v1.1 已实测 iPhone 双向收发。使用下文命令行版前，请在应用中恢复原厂并关闭快速模式。以下为命令行验证和构建记录。
+**[日用版 v3.0.1](daily/README.md) 支持快速开关、MLO 在线切换与可选的家庭 Wi-Fi 智能待命**　v3.0.1 已实测锁屏自动出现后从 iPhone 收照片，v1.1 已实测 iPhone 双向收发。使用下文命令行版前，请在应用中恢复原厂并关闭快速模式。以下为命令行验证和构建记录。
 
 2026-12-20 实测。手机是 PKG110、Android 15、SM8650、WCN7851、`kiwi_v2`、qcacld 5.2.1.92C、`6.1.75-android14-OP-WILD`，KernelSU-Next 33497，SELinux Enforcing。Mac 为 macOS 27.2.1。Finder 在「其他设备」显示 **OnePlus Ace 5**。Mac 端使用系统隔空投送，手机端用 `owly` 命令行。
 

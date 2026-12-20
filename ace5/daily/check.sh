@@ -29,6 +29,12 @@ for p in POST_NOTIFICATIONS BLUETOOTH_CONNECT BLUETOOTH_ADVERTISE; do
 done
 root 'test -f /data/adb/acedrop.lock && ! flock -n 0 </data/adb/acedrop.lock' || { echo "守护锁未持有"; exit 1; }
 echo "通知和蓝牙权限正常，守护锁已持有"
+if root 'test -f /data/user/0/home.ace.drop/shared_prefs/nearby.xml && grep -q "name=\"home\"" /data/user/0/home.ace.drop/shared_prefs/nearby.xml'; then
+    grep -Fq "android.permission.BLUETOOTH_SCAN: granted=true" <<<"$permissions" || { echo "待命缺少扫描权限"; exit 1; }
+    svc=$("${device[@]}" shell dumpsys activity services home.ace.drop/.Standby)
+    grep -q 'isForeground=true' <<<"$svc" || { echo "智能待命未运行，请查看应用"; exit 1; }
+    echo "已指定接入点，待命前台服务运行中"
+fi
 root 'iw dev wlan0 link | grep -E "freq:|Not connected" || true'
 root 'if [ -f mobile.owner ] && [ "$(cut -d" " -f1 mobile.owner)" = "$(cat /proc/sys/kernel/random/boot_id)" ]; then
     if [ -f mobile.ready ]; then

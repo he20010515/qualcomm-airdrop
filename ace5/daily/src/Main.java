@@ -53,6 +53,7 @@ public final class Main extends Activity {
         if(b==null)read(getIntent());
         else{ArrayList<Uri> saved=b.getParcelableArrayList("items",Uri.class);if(saved!=null)inputs.addAll(saved);}
         if(!permitted())requestPermissions(PERMS,2);
+        else if(Standby.enabled(this)&&Standby.state.isEmpty())Standby.resume(this);
     }
     @Override public void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);b.putParcelableArrayList("items",inputs);}
     @Override protected void onNewIntent(Intent i){super.onNewIntent(i);if(i.getClipData()!=null)read(i);}
@@ -81,12 +82,45 @@ public final class Main extends Activity {
             "隔空投送",Icon.createWithResource(this,R.drawable.drop),getMainExecutor(),
             result->Toast.makeText(this,result==2?"磁贴已添加":"可在控制中心编辑磁贴",Toast.LENGTH_SHORT).show());
     }
+    void nearby(){
+        if(Standby.enabled(this)){
+            new AlertDialog.Builder(this).setTitle("智能待命")
+                .setMessage(Standby.state+"。关闭后忘记指定的接入点，仍可手动接收。")
+                .setPositiveButton("停用并忘记", (d,w)->Standby.disable(this))
+                .setNegativeButton("返回",null).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("在当前 Wi-Fi 下智能待命？")
+            .setMessage("仅在当前接入点下，附近有设备发出隔空投送信号时，自动对所有人可见 45 秒。锁屏时也会尝试唤醒。蓝牙信号不能证明身份，每次收件都需要解锁确认。\n\n持续低功耗扫描，开机后恢复。本机保存接入点摘要，不保存蓝牙设备列表。可在通知中停用。")
+            .setPositiveButton("开启待命",(d,w)->{
+                if(checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)!=0)
+                    requestPermissions(new String[]{Manifest.permission.BLUETOOTH_SCAN},3);
+                else bindHome();
+            }).setNegativeButton("取消",null).show();
+    }
+    @Override public void onRequestPermissionsResult(int request,String[] names,int[] results){
+        super.onRequestPermissionsResult(request,names,results);
+        if(request==3&&results.length>0&&results[0]==0)bindHome();
+    }
+    void bindHome(){
+        new Thread(()->{
+            try{
+                String ap=Root.run("sh resident.sh home");
+                runOnUiThread(()->{
+                    if(!isDestroyed()&&!isFinishing()&&ap.matches("[0-9a-f]{64}"))Standby.enable(this,ap);
+                });
+            }catch(Exception e){
+                runOnUiThread(()->Toast.makeText(this,Transfer.error(e),Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
     void render(){
         boolean active=Transfer.active;
+        boolean smart=Standby.enabled(this);
         title.setText(!active&&!inputs.isEmpty()?"已选择 "+inputs.size()+" 项":Transfer.summary());
-        sub.setText(!active&&!inputs.isEmpty()?"先寻找设备，点选接收方后才会发送。":Transfer.detail);
+        sub.setText(!active&&!inputs.isEmpty()?"先寻找设备，点选接收方后才会发送。":(!active&&smart&&Transfer.status.equals("待命")?Standby.state:Transfer.detail));
         bar.setVisibility(Transfer.busy?View.VISIBLE:View.GONE);bar.setIndeterminate(Transfer.total==0);bar.setProgress(Transfer.percent());
-        String key=active+"|"+Transfer.choosing+"|"+Transfer.peers.size()+"|"+Transfer.ticket+"|"+inputs.size()+"|"+permitted()+"|"+Transfer.busy+"|"+Transfer.cancelled;
+        String key=smart+"|"+active+"|"+Transfer.choosing+"|"+Transfer.peers.size()+"|"+Transfer.ticket+"|"+inputs.size()+"|"+permitted()+"|"+Transfer.busy+"|"+Transfer.cancelled;
         if(last.equals(key))return;last=key;actions.removeAllViews();
         if(active){
             String ticket=Transfer.ticket;
@@ -115,9 +149,10 @@ public final class Main extends Activity {
         }else{
             button("所有人可见 10 分钟",true,()->Transfer.command(this,"receive"));
             button("选择文件发送",false,this::pick);
+            button(smart?"智能待命 · 已开启":"智能待命 · 未开启",false,this::nearby);
             button("快速模式设置",false,()->new AlertDialog.Builder(this)
                 .setTitle("快速模式")
-                .setMessage("准备后，开关投送无需重连 Wi-Fi。下次开机时会自动准备。首次准备和恢复原厂会短暂断网。恢复原厂也会关闭自动准备。")
+                .setMessage("准备后，开关投送无需重连 Wi-Fi。下次开机时会自动准备。首次准备和恢复原厂会短暂断网。恢复原厂也会关闭自动准备和智能待命。")
                 .setPositiveButton("准备快速模式",(d,w)->Transfer.command(this,"prepare"))
                 .setNegativeButton("恢复原厂驱动",(d,w)->Transfer.command(this,"stock"))
                 .setNeutralButton("取消",null).show());

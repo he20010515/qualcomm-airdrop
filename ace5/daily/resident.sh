@@ -36,6 +36,17 @@ active5(){
 association(){
     echo "$link" | sed -n -e 's/^Connected to \([^ ]*\).*/\1/p' -e 's/.*freq: \([0-9]*\).*/\1/p' | tr '\n' ','
 }
+fingerprint(){
+    echo "$link" | sed -n 's/^Connected to \([0-9a-f:]*\) .*/\1/p' | sort -u | sha256sum | cut -d' ' -f1
+}
+home(){
+    ready
+    [ -e "$P/awdl_enable" ] && [ -e /data/adb/acedrop.enabled ] || fail "请先准备快速模式"
+    link=$(iw dev wlan0 link) || fail "无法确认接入点"
+    echo "$link" | grep -q '^Connected to ' && echo "$link" | grep -q 'freq: 5[0-9][0-9][0-9]' ||
+        fail "请连接有 5 GHz 链路的家庭 Wi-Fi"
+    fingerprint
+}
 check_net(){
     [ "$(stamp)" = "$network" ] || return 1
     link=$(iw dev wlan0 link) || return 1
@@ -75,6 +86,9 @@ policy(){
     if [ "$kind" != offline ]; then
         addr=$(ip -4 route show table all dev wlan0 | sed -n 's/^default via \([0-9.]*\) .*/\1/p' | head -1)
         if [ -n "$addr" ] && ping -I wlan0 -c 1 -W 1 "$addr" >/dev/null 2>&1; then gw=$addr; fi
+    fi
+    if [ -n "$expected" ]; then
+        [ "$kind" != offline ] && [ "$(fingerprint)" = "$expected" ] || fail "接入点已变化"
     fi
     ap=$(association)
     echo "$boot $kind $network $high $low $gw $ap" >fast.net.tmp
@@ -118,7 +132,7 @@ down(){
     release_net
     [ "$rc" = 0 ] && [ ! -e /sys/class/net/awdlmon0 ] && [ ! -e /sys/class/net/awdl0 ] ||
         fail "无线接口未退出，请回退原厂驱动"
-    rm -f fast.net
+    rm -f fast.net peers.txt peers.tmp
 }
 up(){
     ready
@@ -135,7 +149,7 @@ up(){
     ip link set awdlmon0 mtu 8192 up
     [ "$network" = "$(stamp)" ] || fail "网络状态已变化"
     nohup setsid "$PWD/owly" standalone --presence fixed --monitor awdlmon0 --tap awdl0 \
-        --channel 2437 --mac 02:17:f2:60:00:03 --name "$(cat daily.name)" </dev/null >sta.log 2>&1 &
+        --channel 2437 --mac 02:17:f2:60:00:03 --name "$(cat daily.name)" </dev/null >/dev/null 2>&1 &
     echo $! >sta.pid
     for n in $(seq 1 30); do
         if [ -e /sys/class/net/awdl0 ] && ip -6 rule |grep -q '^101:.*awdl0'; then break; fi
@@ -243,7 +257,8 @@ swap(){
 case "$1" in
     prepare|stock) swap "$1" ;;
     recover) clean_swap ;;
-    up) up ;;
+    home) home ;;
+    up) expected=${2:-}; up ;;
     down) down ;;
     health) health ;;
     *) exit 2 ;;

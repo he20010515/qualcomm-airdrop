@@ -36,7 +36,7 @@ restore() {
     rm -f mobile.ready; echo "$boot $$ $(now)" >mobile.owner
     stop_job
     sh resident.sh down
-    rm -f mobile.owner mobile.ready mobile.idle
+    rm -f mobile.owner mobile.ready mobile.idle mobile.receive
 }
 case "$1" in
   boot)
@@ -54,9 +54,9 @@ case "$1" in
   start)
     if valid; then restore; fi
     if [ -s fast.net ]; then sh resident.sh down; fi
-    rm -f mobile.ready mobile.idle job.pid
+    rm -f mobile.ready mobile.idle mobile.receive job.pid
     echo "$boot $2 $(now)" > mobile.owner
-    if ! sh resident.sh up; then restore; exit 1; fi
+    if ! sh resident.sh up "${3:-}"; then restore; exit 1; fi
     # 短时间内重开使用同一个随机实例，减少 Finder 的重复条目。
     stamp=$(now)
     if [ ! -s mobile.instance ] || [ "$(cut -d' ' -f1 mobile.instance)" != "$boot" ] ||
@@ -72,7 +72,7 @@ case "$1" in
     if [ -f fast.swap ]; then sh resident.sh recover; fi
     if ! valid; then
         sh resident.sh down
-        rm -f mobile.owner mobile.ready mobile.idle
+        rm -f mobile.owner mobile.ready mobile.idle mobile.receive
         exit 0
     fi
     read -r _ pid began < mobile.owner
@@ -83,7 +83,11 @@ case "$1" in
             rm -f mobile.idle
         else
             [ -s mobile.idle ] || now >mobile.idle
-            if [ $(( $(now) - $(cat mobile.idle) )) -gt 40 ]; then restore; exit 0; fi
+            # A receiver which exited has no next job. The app can be
+            # frozen on ColorOS. Browsing, in contrast, waits for a choice.
+            grace=40
+            if [ -e mobile.receive ]; then grace=2; fi
+            if [ $(( $(now) - $(cat mobile.idle) )) -gt "$grace" ]; then restore; exit 0; fi
         fi
     fi
     if [ "$age" -gt 7200 ] || { [ "$age" -gt 90 ] && [ ! -e mobile.ready ]; } ||
@@ -98,6 +102,7 @@ case "$1" in
     valid && [ -e mobile.ready ] || exit 1
     [ -e /sys/class/net/awdl0 ] || exit 1
     echo $$ >job.pid
+    if [ "$1" = receive ]; then touch mobile.receive; fi
     export TMPDIR="$D" OWLY_MOBILE=1 OWLY_INSTANCE="$(cut -d' ' -f3 mobile.instance)"
     exec "$D/owly" "$@"
     ;;

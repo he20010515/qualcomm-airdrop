@@ -1,6 +1,8 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="home.ace.drop" android:versionCode="7" android:versionName="2.2.1">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="home.ace.drop" android:versionCode="9" android:versionName="3.0.1">
  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
  <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+ <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+ <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/>
  <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
@@ -13,6 +15,7 @@
    <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES"/><category android:name="android.intent.category.DEFAULT"/></intent-filter>
   </activity>
   <activity android:name=".Toggle" android:exported="false" android:excludeFromRecents="true" android:theme="@android:style/Theme.NoDisplay"/>
+  <service android:name=".Standby" android:foregroundServiceType="connectedDevice" android:exported="false"/>
   <service android:name=".Transfer" android:foregroundServiceType="connectedDevice" android:exported="false"/>
   <service android:name=".DropTile" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:icon="@drawable/drop" android:exported="true">
    <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>

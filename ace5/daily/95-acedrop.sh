@@ -29,7 +29,21 @@ trusted(){
         fi
         /system/bin/sh "$D/radio.sh" boot </dev/null >"$D/boot.log" 2>&1
     fi
+    # ColorOS can defer BOOT_COMPLETED for sideloaded apps. Respect
+    # opt-in, first unlock, and force-stop. The service checks again.
+    resume_pending=3
     while [ "$(stat -c %i "$script")" = "$version" ]; do
+        if [ "$resume_pending" -gt 0 ] && [ "$(getprop sys.user.0.ce_available)" = true ]; then
+            resume_pending=$((resume_pending-1))
+            prefs=/data/user/0/home.ace.drop/shared_prefs/nearby.xml
+            if trusted && [ -f "$prefs" ] && grep -q 'name="home"' "$prefs" &&
+               dumpsys package home.ace.drop </dev/null | grep -q 'User 0: .*stopped=false' &&
+               ! dumpsys activity services home.ace.drop/.Standby </dev/null | grep -q 'isForeground=true'; then
+                /system/bin/am start-foreground-service --user 0 -n home.ace.drop/.Standby -a resume </dev/null >"$D/standby.log" 2>&1
+            else
+                resume_pending=0
+            fi
+        fi
         if [ -f "$D/mobile.owner" ]; then sleep 3; else sleep 12; fi
         [ "$(stat -c %i "$script")" = "$version" ] || exit 0
         [ -f "$D/mobile.owner" ] || [ -f "$D/fast.swap" ] || continue
